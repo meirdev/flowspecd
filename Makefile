@@ -1,4 +1,4 @@
-.PHONY: fmt
+.PHONY: fmt fix compile-musl test test-xdp
 
 fmt:
 	cargo +nightly fmt
@@ -8,3 +8,14 @@ fix:
 
 compile-musl:
 	cargo build --target x86_64-unknown-linux-musl --release
+
+test:
+	cargo test
+
+# Runs the XDP program in the kernel on crafted packets (BPF_PROG_TEST_RUN).
+# Needs root. The test binary is built as the current user and only run
+# with sudo, so nothing in target/ ends up owned by root.
+test-xdp:
+	cargo test --no-run
+	sudo $$(cargo test --no-run 2>&1 | grep -o 'target/debug/deps/flowspecd-[0-9a-f]*' | tail -1) \
+		kernel_tests --ignored --test-threads=1 --nocapture

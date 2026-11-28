@@ -278,7 +278,7 @@ type StatsMap = PerCpuHashMap<MapData, u64, FsStats>;
 /// The loaded program and its maps
 struct Kernel {
     /// Owns the program and its attachments; dropping it detaches them
-    _ebpf: Ebpf,
+    ebpf: Ebpf,
     rules: Array<MapData, FsRule>,
     active: Array<MapData, FsActive>,
     /// Shared with the metrics thread
@@ -288,6 +288,15 @@ struct Kernel {
     live_base: u32,
     /// Rules installed now, with the (rate, burst) of the limited ones
     installed: HashMap<u64, Option<(u64, u64)>>,
+}
+
+/// Result of one test run of the program
+#[cfg(test)]
+struct TestOutcome {
+    verdict: u32,
+    packet: Vec<u8>,
+    /// Average time per run
+    duration: std::time::Duration,
 }
 
 pub struct XdpBackend {
@@ -309,46 +318,52 @@ impl XdpBackend {
             ));
         }
 
-        let object = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/flowspec.bpf.o"));
-        let mut ebpf = Ebpf::load(object).map_err(|e| kernel("loading the XDP program", e))?;
-
-        let program: &mut Xdp = ebpf
-            .program_mut("flowspec")
-            .ok_or_else(|| XdpError::Kernel("XDP program missing from the object".to_string()))?
-            .try_into()
-            .map_err(|e| kernel("XDP program has the wrong type", e))?;
-        program
-            .load()
-            .map_err(|e| kernel("the kernel rejected the XDP program", e))?;
-
+        let mut kernel_state = Kernel::load()?;
         for name in interfaces {
             let c_name = CString::new(name.as_str())
                 .map_err(|e| kernel(&format!("interface name {:?}", name), e))?;
-            program
+            kernel_state
+                .program()?
                 .attach(&c_name, mode)
                 .map_err(|e| kernel(&format!("attaching to {}", name), e))?;
             info!("XDP program attached to {}", name);
         }
 
-        let mut take = |name: &str| {
-            ebpf.take_map(name)
-                .ok_or_else(|| XdpError::Kernel(format!("map {} missing from the object", name)))
-        };
-        let rules = Array::try_from(take("rules")?).map_err(|e| kernel("map rules", e))?;
-        let active = Array::try_from(take("active")?).map_err(|e| kernel("map active", e))?;
-        let stats = PerCpuHashMap::try_from(take("stats")?).map_err(|e| kernel("map stats", e))?;
-        let buckets = BpfHashMap::try_from(take("buckets")?).map_err(|e| kernel("map buckets", e))?;
-
         Ok(Self {
-            kernel: Some(Kernel {
-                _ebpf: ebpf,
-                rules,
-                active,
-                stats: Arc::new(Mutex::new(stats)),
-                buckets,
-                live_base: 0,
-                installed: HashMap::new(),
-            }),
+            kernel: Some(kernel_state),
+        })
+    }
+
+    /// Load the program without attaching it, to drive it with test packets
+    #[cfg(test)]
+    fn load_detached() -> Result<Self, XdpError> {
+        Ok(Self {
+            kernel: Some(Kernel::load()?),
+        })
+    }
+
+    /// Run the loaded program once on `packet` (BPF_PROG_TEST_RUN).
+    /// Returns the XDP verdict and the packet as the program left it.
+    #[cfg(test)]
+    fn test_run(&mut self, packet: &[u8], repeat: u32) -> Result<TestOutcome, XdpError> {
+        use aya::programs::{TestRun, TestRunOptions};
+
+        let kernel_state = self.kernel.as_mut().expect("program is loaded");
+        let mut out = vec![0u8; packet.len() + 256];
+        let mut options = TestRunOptions::new();
+        options.data_in = Some(packet);
+        options.data_out = Some(&mut out);
+        options.repeat = repeat;
+
+        let result = kernel_state
+            .program()?
+            .test_run(options)
+            .map_err(|e| kernel("BPF_PROG_TEST_RUN", e))?;
+        out.truncate(result.data_size_out as usize);
+        Ok(TestOutcome {
+            verdict: result.return_value,
+            packet: out,
+            duration: result.duration,
         })
     }
 
@@ -371,6 +386,44 @@ impl XdpBackend {
 }
 
 impl Kernel {
+    /// Load the program into the kernel and take hold of its maps
+    fn load() -> Result<Self, XdpError> {
+        let object = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/flowspec.bpf.o"));
+        let mut ebpf = Ebpf::load(object).map_err(|e| kernel("loading the XDP program", e))?;
+
+        let mut take = |name: &str| {
+            ebpf.take_map(name)
+                .ok_or_else(|| XdpError::Kernel(format!("map {} missing from the object", name)))
+        };
+        let rules = Array::try_from(take("rules")?).map_err(|e| kernel("map rules", e))?;
+        let active = Array::try_from(take("active")?).map_err(|e| kernel("map active", e))?;
+        let stats = PerCpuHashMap::try_from(take("stats")?).map_err(|e| kernel("map stats", e))?;
+        let buckets = BpfHashMap::try_from(take("buckets")?).map_err(|e| kernel("map buckets", e))?;
+
+        let mut state = Self {
+            ebpf,
+            rules,
+            active,
+            stats: Arc::new(Mutex::new(stats)),
+            buckets,
+            live_base: 0,
+            installed: HashMap::new(),
+        };
+        state
+            .program()?
+            .load()
+            .map_err(|e| kernel("the kernel rejected the XDP program", e))?;
+        Ok(state)
+    }
+
+    fn program(&mut self) -> Result<&mut Xdp, XdpError> {
+        self.ebpf
+            .program_mut("flowspec")
+            .ok_or_else(|| XdpError::Kernel("XDP program missing from the object".to_string()))?
+            .try_into()
+            .map_err(|e| kernel("XDP program has the wrong type", e))
+    }
+
     fn install(&mut self, compiled: &[FsRule]) -> Result<(), XdpError> {
         let cpus = aya::util::nr_cpus()
             .map_err(|(what, e)| kernel(what, e))?
@@ -495,6 +548,10 @@ impl Backend for XdpBackend {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "xdp_kernel_tests.rs"]
+mod kernel_tests;
 
 #[cfg(test)]
 mod tests {
