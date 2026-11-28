@@ -2,7 +2,7 @@ use deku::prelude::*;
 use num_derive::FromPrimitive;
 use num_traits::FromPrimitive;
 
-use super::flowspec::FlowSpecNlri;
+use super::flowspec::{FlowSpecNlri, NlriList};
 use super::{Afi, Safi};
 
 /// Path attribute type codes (RFC 4271, RFC 4760)
@@ -118,7 +118,7 @@ impl MpReachNlri {
     }
 
     /// Parse FlowSpec NLRI if this is a FlowSpec attribute
-    pub fn parse_flowspec(&self) -> Result<Vec<FlowSpecNlri>, DekuError> {
+    pub fn parse_flowspec(&self) -> Result<NlriList, DekuError> {
         if !self.is_flowspec() {
             return Err(malformed("not a FlowSpec NLRI"));
         }
@@ -144,7 +144,7 @@ impl MpUnreachNlri {
     }
 
     /// Parse FlowSpec withdrawn NLRI
-    pub fn parse_flowspec(&self) -> Result<Vec<FlowSpecNlri>, DekuError> {
+    pub fn parse_flowspec(&self) -> Result<NlriList, DekuError> {
         if !self.is_flowspec() {
             return Err(malformed("not a FlowSpec NLRI"));
         }
@@ -280,7 +280,7 @@ mod tests {
         assert_eq!(mp.next_hop.len(), 0);
 
         let flowspecs = mp.parse_flowspec().unwrap();
-        assert_eq!(flowspecs.len(), 1);
+        assert_eq!(flowspecs.nlris.len(), 1);
     }
 
     #[test]
@@ -297,7 +297,7 @@ mod tests {
         assert_eq!(mp.safi, Safi::FlowSpec);
 
         let flowspecs = mp.parse_flowspec().unwrap();
-        assert_eq!(flowspecs.len(), 1);
+        assert_eq!(flowspecs.nlris.len(), 1);
     }
 
     #[test]
@@ -352,7 +352,7 @@ mod tests {
         .unwrap();
         assert!(v6.is_flowspec());
         let nlris = v6.parse_flowspec().unwrap();
-        assert_eq!(nlris[0].afi, Afi::Ipv6);
+        assert_eq!(nlris.nlris[0].afi, Afi::Ipv6);
     }
 
     #[test]

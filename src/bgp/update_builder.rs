@@ -8,7 +8,7 @@ use deku::DekuContainerWrite;
 use super::flowspec::{
     BitmaskMatch, Component, ComponentType, FlowSpecNlri, NumericMatch, PrefixV6, TrafficAction,
 };
-use super::{Afi, Prefix};
+use super::{Afi, Prefix, AS_TRANS};
 
 /// Path attribute type codes
 const ATTR_ORIGIN: u8 = 1;
@@ -17,6 +17,10 @@ const ATTR_LOCAL_PREF: u8 = 5;
 const ATTR_MP_REACH_NLRI: u8 = 14;
 const ATTR_MP_UNREACH_NLRI: u8 = 15;
 const ATTR_EXTENDED_COMMUNITIES: u8 = 16;
+const ATTR_AS4_PATH: u8 = 17;
+
+/// AS_PATH segment type: ordered list of AS numbers
+const AS_SEQUENCE: u8 = 2;
 
 /// SAFI for FlowSpec
 const SAFI_FLOWSPEC: u8 = 133;
@@ -28,15 +32,43 @@ fn afi_of(nlris: &[&FlowSpecNlri]) -> u16 {
     afi as u16
 }
 
+/// Properties of the session that decide how routes we originate are
+/// described in their path attributes
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathContext {
+    pub local_as: u32,
+    /// The peer is in another AS
+    pub ebgp: bool,
+    /// The peer understands 4-octet AS numbers in AS_PATH (RFC 6793)
+    pub peer_four_octet_as: bool,
+}
+
+impl Default for PathContext {
+    /// An iBGP session between 4-octet capable speakers
+    fn default() -> Self {
+        Self {
+            local_as: 65001,
+            ebgp: false,
+            peer_four_octet_as: true,
+        }
+    }
+}
+
 /// UPDATE message builder
 pub struct UpdateBuilder {
+    context: PathContext,
     announces: Vec<(FlowSpecNlri, TrafficAction)>,
     withdraws: Vec<FlowSpecNlri>,
 }
 
 impl UpdateBuilder {
     pub fn new() -> Self {
+        Self::with_context(PathContext::default())
+    }
+
+    pub fn with_context(context: PathContext) -> Self {
         Self {
+            context,
             announces: Vec::new(),
             withdraws: Vec::new(),
         }
@@ -62,11 +94,15 @@ impl UpdateBuilder {
         // Build path attributes
         let mut path_attrs = Vec::new();
 
-        // For announcements, we need: ORIGIN, AS_PATH, LOCAL_PREF, MP_REACH_NLRI, EXTENDED_COMMUNITIES
+        // For announcements, we need: ORIGIN, AS_PATH, LOCAL_PREF (iBGP only),
+        // MP_REACH_NLRI, EXTENDED_COMMUNITIES
         if !self.announces.is_empty() {
             path_attrs.extend(build_origin_attr());
-            path_attrs.extend(build_as_path_attr());
-            path_attrs.extend(build_local_pref_attr());
+            path_attrs.extend(build_as_path_attrs(&self.context));
+            if !self.context.ebgp {
+                // LOCAL_PREF must not be sent to an external peer
+                path_attrs.extend(build_local_pref_attr());
+            }
 
             let nlris: Vec<&FlowSpecNlri> = self.announces.iter().map(|(n, _)| n).collect();
             path_attrs.extend(build_mp_reach_nlri(&nlris));
@@ -109,13 +145,42 @@ fn build_origin_attr() -> Vec<u8> {
     ]
 }
 
-/// Build AS_PATH attribute (empty)
-fn build_as_path_attr() -> Vec<u8> {
-    vec![
-        0x40,         // Flags: Transitive, Well-known
-        ATTR_AS_PATH,
-        0x00,         // Length: 0 bytes (empty AS_PATH)
-    ]
+/// Build AS_PATH (and AS4_PATH when needed) for a route we originate.
+///
+/// To an internal peer the path is empty. To an external peer it holds our
+/// own AS (RFC 4271 Section 5.1.2). A peer without 4-octet AS support gets
+/// 2-octet AS numbers, with AS_TRANS standing in for a large one and the
+/// real path in AS4_PATH (RFC 6793 Section 4.2.2).
+fn build_as_path_attrs(context: &PathContext) -> Vec<u8> {
+    if !context.ebgp {
+        return vec![
+            0x40, // Flags: Transitive, Well-known
+            ATTR_AS_PATH,
+            0x00, // Length: 0 bytes (empty AS_PATH)
+        ];
+    }
+
+    let segment_header = [AS_SEQUENCE, 1]; // one AS number follows
+    let four_octet = context.local_as.to_be_bytes();
+
+    if context.peer_four_octet_as {
+        let mut attr = vec![0x40, ATTR_AS_PATH, 6];
+        attr.extend_from_slice(&segment_header);
+        attr.extend_from_slice(&four_octet);
+        return attr;
+    }
+
+    let two_octet = u16::try_from(context.local_as).unwrap_or(AS_TRANS);
+    let mut attrs = vec![0x40, ATTR_AS_PATH, 4];
+    attrs.extend_from_slice(&segment_header);
+    attrs.extend_from_slice(&two_octet.to_be_bytes());
+    if two_octet == AS_TRANS {
+        // Optional transitive
+        attrs.extend_from_slice(&[0xC0, ATTR_AS4_PATH, 6]);
+        attrs.extend_from_slice(&segment_header);
+        attrs.extend_from_slice(&four_octet);
+    }
+    attrs
 }
 
 /// Build LOCAL_PREF attribute (default 100)
@@ -509,6 +574,63 @@ mod tests {
 
         // Should have MP_UNREACH_NLRI
         assert!(bytes.len() > 4);
+    }
+
+    fn announce_attrs(context: PathContext) -> Vec<crate::bgp::attributes::PathAttribute> {
+        use crate::bgp::command::parse_command;
+        let cmd = parse_command("announce flowspec destination-port =80 then discard").unwrap();
+        let mut builder = UpdateBuilder::with_context(context);
+        builder.announce(cmd.flowspec, cmd.action.unwrap());
+        let body = builder.build();
+        let attr_len = u16::from_be_bytes([body[2], body[3]]) as usize;
+        assert_eq!(body.len(), 4 + attr_len);
+        crate::bgp::attributes::parse_path_attributes(&body[4..]).unwrap()
+    }
+
+    #[test]
+    fn test_ibgp_path_attributes() {
+        use crate::bgp::attributes::PathAttribute;
+        let attrs = announce_attrs(PathContext::default());
+        assert!(attrs.contains(&PathAttribute::AsPath(vec![])));
+        assert!(attrs.contains(&PathAttribute::LocalPref(100)));
+    }
+
+    #[test]
+    fn test_ebgp_path_attributes() {
+        use crate::bgp::attributes::PathAttribute;
+        let attrs = announce_attrs(PathContext {
+            local_as: 65001,
+            ebgp: true,
+            peer_four_octet_as: true,
+        });
+        // AS_SEQUENCE of one 4-octet AS, and no LOCAL_PREF
+        assert!(attrs.contains(&PathAttribute::AsPath(vec![2, 1, 0, 0, 0xFD, 0xE9])));
+        assert!(!attrs.iter().any(|a| matches!(a, PathAttribute::LocalPref(_))));
+    }
+
+    #[test]
+    fn test_ebgp_to_two_octet_peer() {
+        use crate::bgp::attributes::PathAttribute;
+        let old_peer = |local_as| {
+            announce_attrs(PathContext {
+                local_as,
+                ebgp: true,
+                peer_four_octet_as: false,
+            })
+        };
+
+        // A small AS fits the 2-octet path; no AS4_PATH needed
+        let attrs = old_peer(65001);
+        assert!(attrs.contains(&PathAttribute::AsPath(vec![2, 1, 0xFD, 0xE9])));
+        assert!(!attrs.iter().any(|a| matches!(a, PathAttribute::Unknown { type_code: 17, .. })));
+
+        // A large AS: AS_TRANS in AS_PATH, the real number in AS4_PATH
+        let attrs = old_peer(4_200_000_001);
+        assert!(attrs.contains(&PathAttribute::AsPath(vec![2, 1, 0x5B, 0xA0])));
+        assert!(attrs.contains(&PathAttribute::Unknown {
+            type_code: 17,
+            data: vec![2, 1, 0xFA, 0x56, 0xEA, 0x01],
+        }));
     }
 
     #[test]

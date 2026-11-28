@@ -1,8 +1,6 @@
-use prometheus::{Encoder, GaugeVec, Opts, Registry, TextEncoder};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::process::Command;
-use std::sync::Arc;
 use std::thread;
 use sysinfo::Networks;
 use tiny_http::{Response, Server};
@@ -96,213 +94,168 @@ fn collect_nft_metrics() -> Vec<RuleMetrics> {
     }
 }
 
-/// Start the metrics HTTP server on the given port
-pub fn start_server(port: u16) {
-    let addr = format!("0.0.0.0:{}", port);
+/// Per-interface totals: rx/tx bytes, packets and errors
+#[derive(Debug, Default, PartialEq)]
+struct InterfaceMetrics {
+    name: String,
+    rx_bytes: u64,
+    tx_bytes: u64,
+    rx_packets: u64,
+    tx_packets: u64,
+    rx_errors: u64,
+    tx_errors: u64,
+}
 
-    // Create prometheus registry and gauges
-    let registry = Arc::new(Registry::new());
+fn collect_interface_metrics() -> Vec<InterfaceMetrics> {
+    let networks = Networks::new_with_refreshed_list();
+    let mut interfaces: Vec<InterfaceMetrics> = networks
+        .iter()
+        .map(|(name, data)| InterfaceMetrics {
+            name: name.clone(),
+            rx_bytes: data.total_received(),
+            tx_bytes: data.total_transmitted(),
+            rx_packets: data.total_packets_received(),
+            tx_packets: data.total_packets_transmitted(),
+            rx_errors: data.total_errors_on_received(),
+            tx_errors: data.total_errors_on_transmitted(),
+        })
+        .collect();
+    interfaces.sort_by(|a, b| a.name.cmp(&b.name));
+    interfaces
+}
 
-    let matched_packets_gauge = GaugeVec::new(
-        Opts::new(
+/// Escape a label value for the Prometheus text format
+fn label_value(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+/// Append one counter family in Prometheus text exposition format
+fn write_counter<T>(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    label: &str,
+    samples: &[T],
+    sample: impl Fn(&T) -> (&str, u64),
+) {
+    if samples.is_empty() {
+        return;
+    }
+    out.push_str(&format!("# HELP {} {}\n# TYPE {} counter\n", name, help, name));
+    for item in samples {
+        let (label_text, value) = sample(item);
+        out.push_str(&format!(
+            "{}{{{}=\"{}\"}} {}\n",
+            name,
+            label,
+            label_value(label_text),
+            value
+        ));
+    }
+}
+
+/// Render everything served on /metrics. The values are kernel counters,
+/// so they are exposed as counters and may reset (a rule re-created, an
+/// interface re-plugged).
+fn render_metrics(rules: &[RuleMetrics], interfaces: &[InterfaceMetrics]) -> String {
+    let mut out = String::new();
+
+    type RuleField = fn(&RuleMetrics) -> u64;
+    let rule_families: [(&str, &str, RuleField); 4] = [
+        (
             "flowspec_rule_matched_packets_total",
             "Total packets matched by FlowSpec rule",
+            |m| m.matched_packets,
         ),
-        &["rule"],
-    )
-    .unwrap();
-
-    let matched_bytes_gauge = GaugeVec::new(
-        Opts::new(
+        (
             "flowspec_rule_matched_bytes_total",
             "Total bytes matched by FlowSpec rule",
+            |m| m.matched_bytes,
         ),
-        &["rule"],
-    )
-    .unwrap();
-
-    let dropped_packets_gauge = GaugeVec::new(
-        Opts::new(
+        (
             "flowspec_rule_dropped_packets_total",
             "Total packets dropped by FlowSpec rule (rate-limited or blocked)",
+            |m| m.dropped_packets,
         ),
-        &["rule"],
-    )
-    .unwrap();
-
-    let dropped_bytes_gauge = GaugeVec::new(
-        Opts::new(
+        (
             "flowspec_rule_dropped_bytes_total",
             "Total bytes dropped by FlowSpec rule (rate-limited or blocked)",
+            |m| m.dropped_bytes,
         ),
-        &["rule"],
-    )
-    .unwrap();
+    ];
+    for (name, help, field) in rule_families {
+        write_counter(&mut out, name, help, "rule", rules, |m| (&m.rule, field(m)));
+    }
 
-    // Network interface metrics
-    let net_rx_bytes_gauge = GaugeVec::new(
-        Opts::new(
+    type InterfaceField = fn(&InterfaceMetrics) -> u64;
+    let interface_families: [(&str, &str, InterfaceField); 6] = [
+        (
             "network_receive_bytes_total",
             "Total bytes received on network interface",
+            |i| i.rx_bytes,
         ),
-        &["interface"],
-    )
-    .unwrap();
-
-    let net_tx_bytes_gauge = GaugeVec::new(
-        Opts::new(
+        (
             "network_transmit_bytes_total",
             "Total bytes transmitted on network interface",
+            |i| i.tx_bytes,
         ),
-        &["interface"],
-    )
-    .unwrap();
-
-    let net_rx_packets_gauge = GaugeVec::new(
-        Opts::new(
+        (
             "network_receive_packets_total",
             "Total packets received on network interface",
+            |i| i.rx_packets,
         ),
-        &["interface"],
-    )
-    .unwrap();
-
-    let net_tx_packets_gauge = GaugeVec::new(
-        Opts::new(
+        (
             "network_transmit_packets_total",
             "Total packets transmitted on network interface",
+            |i| i.tx_packets,
         ),
-        &["interface"],
-    )
-    .unwrap();
-
-    let net_rx_errors_gauge = GaugeVec::new(
-        Opts::new(
+        (
             "network_receive_errors_total",
             "Total receive errors on network interface",
+            |i| i.rx_errors,
         ),
-        &["interface"],
-    )
-    .unwrap();
-
-    let net_tx_errors_gauge = GaugeVec::new(
-        Opts::new(
+        (
             "network_transmit_errors_total",
             "Total transmit errors on network interface",
+            |i| i.tx_errors,
         ),
-        &["interface"],
-    )
-    .unwrap();
+    ];
+    for (name, help, field) in interface_families {
+        write_counter(&mut out, name, help, "interface", interfaces, |i| {
+            (&i.name, field(i))
+        });
+    }
 
-    registry
-        .register(Box::new(matched_packets_gauge.clone()))
-        .unwrap();
-    registry
-        .register(Box::new(matched_bytes_gauge.clone()))
-        .unwrap();
-    registry
-        .register(Box::new(dropped_packets_gauge.clone()))
-        .unwrap();
-    registry
-        .register(Box::new(dropped_bytes_gauge.clone()))
-        .unwrap();
-    registry
-        .register(Box::new(net_rx_bytes_gauge.clone()))
-        .unwrap();
-    registry
-        .register(Box::new(net_tx_bytes_gauge.clone()))
-        .unwrap();
-    registry
-        .register(Box::new(net_rx_packets_gauge.clone()))
-        .unwrap();
-    registry
-        .register(Box::new(net_tx_packets_gauge.clone()))
-        .unwrap();
-    registry
-        .register(Box::new(net_rx_errors_gauge.clone()))
-        .unwrap();
-    registry
-        .register(Box::new(net_tx_errors_gauge.clone()))
-        .unwrap();
+    out
+}
+
+/// Start the metrics HTTP server on the given address and port
+pub fn start_server(address: &str, port: u16) {
+    let addr = format!("{}:{}", address, port);
 
     thread::spawn(move || {
         let server = match Server::http(&addr) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("Failed to start metrics server: {}", e);
+                error!("Failed to start metrics server on {}: {}", addr, e);
                 return;
             }
         };
 
-        println!("Metrics server listening on http://{}/metrics", addr);
+        info!("Metrics server listening on http://{}/metrics", addr);
 
         for request in server.incoming_requests() {
-            let path = request.url();
-
-            let response = if path == "/metrics" {
-                // Reset gauges and collect fresh data
-                matched_packets_gauge.reset();
-                matched_bytes_gauge.reset();
-                dropped_packets_gauge.reset();
-                dropped_bytes_gauge.reset();
-                net_rx_bytes_gauge.reset();
-                net_tx_bytes_gauge.reset();
-                net_rx_packets_gauge.reset();
-                net_tx_packets_gauge.reset();
-                net_rx_errors_gauge.reset();
-                net_tx_errors_gauge.reset();
-
-                // Collect nftables metrics
-                for m in collect_nft_metrics() {
-                    matched_packets_gauge
-                        .with_label_values(&[&m.rule])
-                        .set(m.matched_packets as f64);
-                    matched_bytes_gauge
-                        .with_label_values(&[&m.rule])
-                        .set(m.matched_bytes as f64);
-                    dropped_packets_gauge
-                        .with_label_values(&[&m.rule])
-                        .set(m.dropped_packets as f64);
-                    dropped_bytes_gauge
-                        .with_label_values(&[&m.rule])
-                        .set(m.dropped_bytes as f64);
-                }
-
-                // Collect network interface metrics
-                let networks = Networks::new_with_refreshed_list();
-                for (name, data) in &networks {
-                    net_rx_bytes_gauge
-                        .with_label_values(&[name])
-                        .set(data.total_received() as f64);
-                    net_tx_bytes_gauge
-                        .with_label_values(&[name])
-                        .set(data.total_transmitted() as f64);
-                    net_rx_packets_gauge
-                        .with_label_values(&[name])
-                        .set(data.total_packets_received() as f64);
-                    net_tx_packets_gauge
-                        .with_label_values(&[name])
-                        .set(data.total_packets_transmitted() as f64);
-                    net_rx_errors_gauge
-                        .with_label_values(&[name])
-                        .set(data.total_errors_on_received() as f64);
-                    net_tx_errors_gauge
-                        .with_label_values(&[name])
-                        .set(data.total_errors_on_transmitted() as f64);
-                }
-
-                // Encode metrics
-                let encoder = TextEncoder::new();
-                let metric_families = registry.gather();
-                let mut buffer = Vec::new();
-                encoder.encode(&metric_families, &mut buffer).unwrap();
-
-                Response::from_data(buffer).with_header(
+            let response = if request.url() == "/metrics" {
+                let body = render_metrics(&collect_nft_metrics(), &collect_interface_metrics());
+                Response::from_string(body).with_header(
                     tiny_http::Header::from_bytes(
                         &b"Content-Type"[..],
-                        encoder.format_type().as_bytes(),
+                        &b"text/plain; version=0.0.4; charset=utf-8"[..],
                     )
-                    .unwrap(),
+                    .expect("static header is valid"),
                 )
             } else {
                 Response::from_string("Not Found").with_status_code(404)
@@ -353,6 +306,34 @@ mod tests {
                 rule("fs_cc", (3, 180), (0, 0)),
             ]
         );
+    }
+
+    #[test]
+    fn test_render_metrics() {
+        let rules = vec![RuleMetrics {
+            rule: "fs_aa".to_string(),
+            matched_packets: 100,
+            matched_bytes: 9000,
+            dropped_packets: 40,
+            dropped_bytes: 3600,
+        }];
+        let interfaces = vec![InterfaceMetrics {
+            name: "eth\"0".to_string(),
+            rx_bytes: 5,
+            ..Default::default()
+        }];
+        let text = render_metrics(&rules, &interfaces);
+
+        assert!(text.contains("# TYPE flowspec_rule_matched_packets_total counter\n"));
+        assert!(text.contains("flowspec_rule_matched_packets_total{rule=\"fs_aa\"} 100\n"));
+        assert!(text.contains("flowspec_rule_dropped_bytes_total{rule=\"fs_aa\"} 3600\n"));
+        // Label values are escaped
+        assert!(text.contains("network_receive_bytes_total{interface=\"eth\\\"0\"} 5\n"));
+        // Every sample line belongs to a declared family
+        assert_eq!(text.matches("# TYPE ").count(), 10);
+
+        // No rules: no rule families at all, rather than empty ones
+        assert!(!render_metrics(&[], &interfaces).contains("flowspec_rule"));
     }
 
     #[test]

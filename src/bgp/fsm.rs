@@ -10,8 +10,11 @@ use tokio::sync::mpsc;
 use super::command::PipeCommand;
 use super::flowspec::{FlowSpecNlri, TrafficAction};
 use super::session::{Message, Session, SessionError};
-use super::update_builder::UpdateBuilder;
-use super::{ErrorCode, Notification, Open, Update};
+use super::update_builder::{PathContext, UpdateBuilder};
+use super::{
+    ErrorCode, Notification, Open, PeerCapabilities, Safi, Update, BGP_HEADER_LEN,
+    BGP_MAX_MESSAGE_LEN,
+};
 
 /// Action for a locally announced route given without `then`: discard
 const DEFAULT_LOCAL_ACTION: TrafficAction = TrafficAction::RateBytes {
@@ -180,7 +183,9 @@ pub enum FsmError {
 #[derive(Debug, Clone)]
 pub struct FsmConfig {
     /// Local AS number
-    pub my_as: u16,
+    pub my_as: u32,
+    /// AS number the peer must present; any AS is accepted when unset
+    pub peer_as: Option<u32>,
     /// BGP Router ID
     pub bgp_id: u32,
     /// Configured hold time (will be negotiated)
@@ -196,9 +201,10 @@ pub struct FsmConfig {
 }
 
 impl FsmConfig {
-    pub fn new(my_as: u16, bgp_id: u32, hold_time: u16) -> Self {
+    pub fn new(my_as: u32, bgp_id: u32, hold_time: u16) -> Self {
         Self {
             my_as,
+            peer_as: None,
             bgp_id,
             hold_time,
             peer_addr: None,
@@ -217,6 +223,67 @@ impl FsmConfig {
         self.listen_addr = Some(addr);
         self
     }
+}
+
+/// What we need to know about the peer to send it routes
+struct PeerInfo {
+    capabilities: PeerCapabilities,
+    path: PathContext,
+}
+
+impl PeerInfo {
+    fn new(config: &FsmConfig, peer_open: &Open) -> Self {
+        let capabilities = peer_open.capabilities();
+        let path = PathContext {
+            local_as: config.my_as,
+            ebgp: peer_open.asn() != config.my_as,
+            peer_four_octet_as: capabilities.four_octet_as.is_some(),
+        };
+        Self { capabilities, path }
+    }
+}
+
+/// Send one FlowSpec announcement and/or withdrawal as an UPDATE.
+///
+/// A route the peer cannot take (family not negotiated, or too large for
+/// one message) is skipped with a log line; that is not a session error.
+async fn send_flowspec(
+    session: &mut Session,
+    peer: &PeerInfo,
+    announce: Option<(&FlowSpecNlri, &TrafficAction)>,
+    withdraw: Option<&FlowSpecNlri>,
+) -> Result<(), FsmError> {
+    let mut builder = UpdateBuilder::with_context(peer.path);
+
+    for nlri in announce.iter().map(|(nlri, _)| *nlri).chain(withdraw) {
+        if !peer.capabilities.supports(nlri.afi, Safi::FlowSpec) {
+            warn!(
+                "Peer did not negotiate {:?} FlowSpec, not sending: {}",
+                nlri.afi, nlri
+            );
+            return Ok(());
+        }
+    }
+
+    if let Some((nlri, action)) = announce {
+        info!("Announcing: {}", nlri);
+        builder.announce(nlri.clone(), action.clone());
+    }
+    if let Some(nlri) = withdraw {
+        info!("Withdrawing: {}", nlri);
+        builder.withdraw(nlri.clone());
+    }
+
+    let body = builder.build();
+    if BGP_HEADER_LEN + body.len() > BGP_MAX_MESSAGE_LEN {
+        warn!(
+            "UPDATE of {} bytes exceeds the BGP message limit, not sending",
+            BGP_HEADER_LEN + body.len()
+        );
+        return Ok(());
+    }
+    session.send_update(body).await?;
+    Ok(())
 }
 
 /// Timer state - stores when the timer should fire
@@ -324,14 +391,12 @@ impl Fsm {
     /// session is established, so routes injected earlier (or before a
     /// reconnect) are not lost.
     pub async fn advertise_local_routes(&mut self) -> Result<(), FsmError> {
-        let Some(session) = self.session.as_mut() else {
+        let (Some(session), Some(peer)) = (self.session.as_mut(), self.peer_open.as_ref()) else {
             return Ok(());
         };
+        let peer = PeerInfo::new(&self.config, peer);
         for (nlri, action) in &self.local_routes {
-            eprintln!("FSM: Announcing local route: {:?}", nlri.components);
-            let mut builder = UpdateBuilder::new();
-            builder.announce(nlri.clone(), action.clone());
-            session.send_update(builder.build()).await?;
+            send_flowspec(session, &peer, Some((nlri, action)), None).await?;
         }
         Ok(())
     }
@@ -442,7 +507,7 @@ impl Fsm {
         self.state = next_state;
 
         if old_state != next_state {
-            eprintln!("FSM: {} -> {}", old_state, next_state);
+            info!("State: {} -> {}", old_state, next_state);
         }
 
         action
@@ -459,10 +524,10 @@ impl Fsm {
             // === Command Events ===
             // Handle shutdown command in any state - triggers ManualStop
             (_, FsmEvent::CommandReceived(PipeCommand::Shutdown)) => {
-                eprintln!("FSM: Shutdown command received");
+                info!("Shutdown command received");
                 self.shutdown_requested = true;
                 // Delegate to ManualStop handling
-                return self.transition(FsmEvent::ManualStop);
+                self.transition(FsmEvent::ManualStop)
             }
 
             // Handle FlowSpec command in Established state - send UPDATE
@@ -482,7 +547,7 @@ impl Fsm {
 
             // Not established: the route is recorded and sent once it is
             (_, FsmEvent::CommandReceived(PipeCommand::FlowSpec(_))) => {
-                eprintln!("FSM: Session not established, command applies when it is");
+                info!("Session not established; the route is announced when it is");
                 (self.state, FsmAction::None)
             }
 
@@ -562,7 +627,7 @@ impl Fsm {
             (FsmState::Connect, event) => {
                 self.stop_all_timers();
                 self.connect_retry_counter += 1;
-                eprintln!("FSM: Unexpected event {} in Connect state", event);
+                warn!("Unexpected event {} in Connect state", event);
                 (FsmState::Idle, FsmAction::ReleaseResources)
             }
 
@@ -621,7 +686,7 @@ impl Fsm {
             (FsmState::Active, event) => {
                 self.stop_all_timers();
                 self.connect_retry_counter += 1;
-                eprintln!("FSM: Unexpected event {} in Active state", event);
+                warn!("Unexpected event {} in Active state", event);
                 (FsmState::Idle, FsmAction::ReleaseResources)
             }
 
@@ -718,7 +783,7 @@ impl Fsm {
             (FsmState::OpenSent, event) => {
                 self.stop_all_timers();
                 self.connect_retry_counter += 1;
-                eprintln!("FSM: Unexpected event {} in OpenSent state", event);
+                warn!("Unexpected event {} in OpenSent state", event);
                 (
                     FsmState::Idle,
                     FsmAction::SendNotification {
@@ -813,7 +878,7 @@ impl Fsm {
             (FsmState::OpenConfirm, event) => {
                 self.stop_all_timers();
                 self.connect_retry_counter += 1;
-                eprintln!("FSM: Unexpected event {} in OpenConfirm state", event);
+                warn!("Unexpected event {} in OpenConfirm state", event);
                 (
                     FsmState::Idle,
                     FsmAction::SendNotification {
@@ -914,7 +979,7 @@ impl Fsm {
             (FsmState::Established, event) => {
                 self.stop_all_timers();
                 self.connect_retry_counter += 1;
-                eprintln!("FSM: Unexpected event {} in Established state", event);
+                warn!("Unexpected event {} in Established state", event);
                 (
                     FsmState::Idle,
                     FsmAction::SendNotification {
@@ -983,7 +1048,7 @@ impl Fsm {
                 } => {
                     match result {
                         Ok((stream, peer_addr)) => {
-                            eprintln!("FSM: Accepted connection from {}", peer_addr);
+                            info!("Accepted connection from {}", peer_addr);
                             let session = Session::new(
                                 stream,
                                 self.config.my_as,
@@ -995,7 +1060,7 @@ impl Fsm {
                             return Ok(FsmEvent::TcpConnectionConfirmed);
                         }
                         Err(e) => {
-                            eprintln!("FSM: Accept failed: {}", e);
+                            warn!("Accept failed: {}", e);
                             return Ok(FsmEvent::TcpConnectionFails);
                         }
                     }
@@ -1029,11 +1094,25 @@ impl Fsm {
                         Ok(Message::Open(open)) => {
                             // Validate OPEN message per RFC 4271 Section 6.2
                             if let Err(e) = open.validate(self.config.bgp_id) {
-                                eprintln!("FSM: OPEN validation failed: {}", e.description);
+                                warn!("OPEN validation failed: {}", e.description);
                                 return Ok(FsmEvent::BgpOpenMsgErr {
                                     subcode: e.subcode,
                                     data: e.data,
                                 });
+                            }
+                            // Bad Peer AS (RFC 4271 Section 6.2)
+                            if let Some(expected) = self.config.peer_as {
+                                if open.asn() != expected {
+                                    warn!(
+                                        "Peer AS {} does not match configured {}",
+                                        open.asn(),
+                                        expected
+                                    );
+                                    return Ok(FsmEvent::BgpOpenMsgErr {
+                                        subcode: 2,
+                                        data: vec![],
+                                    });
+                                }
                             }
                             return Ok(FsmEvent::BgpOpen(open));
                         }
@@ -1043,7 +1122,7 @@ impl Fsm {
                         Ok(Message::Update(update)) => {
                             // Validate UPDATE message per RFC 4271 Section 6.3
                             if let Err(e) = update.validate() {
-                                eprintln!("FSM: UPDATE validation failed: {}", e.description);
+                                warn!("UPDATE validation failed: {}", e.description);
                                 return Ok(FsmEvent::UpdateMsgErr {
                                     subcode: e.subcode,
                                     data: e.data,
@@ -1059,39 +1138,39 @@ impl Fsm {
                             return Ok(FsmEvent::NotifMsg(n));
                         }
                         Err(SessionError::NotSynchronized) => {
-                            eprintln!("FSM: Bad marker in message header");
+                            warn!("Bad marker in message header");
                             return Ok(FsmEvent::BgpHeaderErr {
                                 subcode: 1, // Connection Not Synchronized
                                 data: vec![],
                             });
                         }
                         Err(SessionError::BadLength(length)) => {
-                            eprintln!("FSM: Bad message length {}", length);
+                            warn!("Bad message length {}", length);
                             return Ok(FsmEvent::BgpHeaderErr {
                                 subcode: 2, // Bad Message Length
                                 data: length.to_be_bytes().to_vec(),
                             });
                         }
                         Err(SessionError::BadType(type_code)) => {
-                            eprintln!("FSM: Bad message type {}", type_code);
+                            warn!("Bad message type {}", type_code);
                             return Ok(FsmEvent::BgpHeaderErr {
                                 subcode: 3, // Bad Message Type
                                 data: vec![type_code],
                             });
                         }
                         Err(SessionError::BadOpen { subcode, data, reason }) => {
-                            eprintln!("FSM: Malformed OPEN: {}", reason);
+                            warn!("Malformed OPEN: {}", reason);
                             return Ok(FsmEvent::BgpOpenMsgErr { subcode, data });
                         }
                         Err(SessionError::BadUpdate(reason)) => {
-                            eprintln!("FSM: Malformed UPDATE: {}", reason);
+                            warn!("Malformed UPDATE: {}", reason);
                             return Ok(FsmEvent::UpdateMsgErr {
                                 subcode: 1, // Malformed Attribute List
                                 data: vec![],
                             });
                         }
                         Err(e) => {
-                            eprintln!("FSM: Session read failed: {}", e);
+                            info!("Connection lost: {}", e);
                             return Ok(FsmEvent::TcpConnectionFails);
                         }
                     }
@@ -1108,7 +1187,7 @@ impl Fsm {
 
             FsmAction::InitiateTcp => {
                 if let Some(ref addr) = self.config.peer_addr {
-                    eprintln!("FSM: Initiating TCP connection to {}", addr);
+                    info!("Initiating TCP connection to {}", addr);
                     match TcpStream::connect(addr).await {
                         Ok(stream) => {
                             let session = Session::new(
@@ -1122,7 +1201,7 @@ impl Fsm {
                             return Ok(Some(FsmEvent::TcpConnectionConfirmed));
                         }
                         Err(e) => {
-                            eprintln!("FSM: TCP connect failed: {}", e);
+                            warn!("TCP connect failed: {}", e);
                             return Ok(Some(FsmEvent::TcpConnectionFails));
                         }
                     }
@@ -1134,14 +1213,14 @@ impl Fsm {
                 // Every path here follows a failed or absent connection
                 self.session = None;
                 if let Some(ref addr) = self.config.listen_addr {
-                    eprintln!("FSM: Starting TCP listener on {}", addr);
+                    info!("Starting TCP listener on {}", addr);
                     match TcpListener::bind(addr).await {
                         Ok(listener) => {
                             self.listener = Some(listener);
                             Ok(None)
                         }
                         Err(e) => {
-                            eprintln!("FSM: TCP listen failed: {}", e);
+                            warn!("TCP listen failed: {}", e);
                             Err(FsmError::Io(e))
                         }
                     }
@@ -1152,7 +1231,7 @@ impl Fsm {
 
             FsmAction::SendOpen => {
                 if let Some(ref mut session) = self.session {
-                    eprintln!("FSM: Sending OPEN");
+                    debug!("Sending OPEN");
                     session.send_open().await?;
                 }
                 Ok(None)
@@ -1160,7 +1239,7 @@ impl Fsm {
 
             FsmAction::SendKeepalive => {
                 if let Some(ref mut session) = self.session {
-                    eprintln!("FSM: Sending KEEPALIVE");
+                    debug!("Sending KEEPALIVE");
                     session.send_keepalive().await?;
                 }
                 Ok(None)
@@ -1172,8 +1251,8 @@ impl Fsm {
                 data,
             } => {
                 if let Some(ref mut session) = self.session {
-                    eprintln!(
-                        "FSM: Sending NOTIFICATION {:?} subcode {}",
+                    info!(
+                        "Sending NOTIFICATION {:?} subcode {}",
                         error_code, subcode
                     );
                     session.send_notification(error_code, subcode, data).await?;
@@ -1190,12 +1269,12 @@ impl Fsm {
             }
 
             FsmAction::SessionEstablished => {
-                eprintln!("FSM: Session ESTABLISHED");
+                info!("Session ESTABLISHED");
                 Ok(None)
             }
 
             FsmAction::PeerNotification(notification) => {
-                eprintln!("FSM: Peer sent NOTIFICATION: {}", notification);
+                debug!("Peer sent NOTIFICATION: {}", notification);
                 self.release_resources();
                 Err(FsmError::PeerNotification(notification))
             }
@@ -1206,28 +1285,14 @@ impl Fsm {
             }
 
             FsmAction::SendUpdate { announce, withdraw } => {
-                eprintln!("FSM: execute_action SendUpdate, state={}", self.state);
-                if let Some(ref mut session) = self.session {
-                    let mut builder = UpdateBuilder::new();
-
-                    if let Some((nlri, action)) = announce {
-                        eprintln!("FSM: Sending FlowSpec announce: {:?}", nlri.components);
-                        eprintln!("FSM: Traffic action: {:?}", action);
-                        builder.announce(nlri, action);
-                    }
-
-                    if let Some(nlri) = withdraw {
-                        eprintln!("FSM: Sending FlowSpec withdraw: {:?}", nlri.components);
-                        builder.withdraw(nlri);
-                    }
-
-                    let update_bytes = builder.build();
-                    eprintln!("FSM: Calling session.send_update with {} bytes", update_bytes.len());
-                    session.send_update(update_bytes).await?;
-                    eprintln!("FSM: send_update completed successfully");
-                } else {
-                    eprintln!("FSM: WARNING - no session available for SendUpdate!");
-                }
+                let (Some(session), Some(peer)) = (self.session.as_mut(), self.peer_open.as_ref())
+                else {
+                    warn!("No session available for SendUpdate");
+                    return Ok(None);
+                };
+                let peer = PeerInfo::new(&self.config, peer);
+                let announce = announce.as_ref().map(|(nlri, action)| (nlri, action));
+                send_flowspec(session, &peer, announce, withdraw.as_ref()).await?;
                 Ok(None)
             }
         }
@@ -1261,19 +1326,14 @@ impl Fsm {
         }
 
         // Execute actions and handle any follow-up events
-        loop {
-            match self.execute_action(action).await? {
-                Some(follow_up_event) => {
-                    action = self.handle_event(follow_up_event);
-                    // Check if this new action needs special handling
-                    match &action {
-                        FsmAction::ProcessUpdate(_) | FsmAction::SessionEstablished => {
-                            return Ok(action);
-                        }
-                        _ => {}
-                    }
-                }
-                None => break,
+        while let Some(follow_up_event) = self.execute_action(action).await? {
+            action = self.handle_event(follow_up_event);
+            // Check if this new action needs special handling
+            if matches!(
+                action,
+                FsmAction::ProcessUpdate(_) | FsmAction::SessionEstablished
+            ) {
+                return Ok(action);
             }
         }
 

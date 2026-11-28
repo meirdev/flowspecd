@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -23,6 +23,9 @@ const BASE_CHAIN_SPEC: &str = "{ type filter hook forward priority -10; policy a
 /// `_d` counts packets it dropped.
 pub const MATCH_COUNTER_SUFFIX: &str = "_m";
 pub const DROP_COUNTER_SUFFIX: &str = "_d";
+/// A rate-limited rule also owns the limiter `<rule id>_l`. As a named
+/// object its token bucket carries over when the ruleset is replaced.
+const LIMIT_SUFFIX: &str = "_l";
 
 /// nft's `tcp flags` covers the low 8 flag bits (FIN..CWR)
 const NFT_TCP_FLAGS_BITS: u16 = 0x00FF;
@@ -51,6 +54,8 @@ struct Objects {
     /// Per-rule chains (used by rate-limited rules)
     chains: BTreeSet<String>,
     counters: BTreeSet<String>,
+    /// Rate limiters by name, with their rate
+    limits: BTreeMap<String, String>,
 }
 
 pub struct Nftables {
@@ -145,7 +150,7 @@ impl Backend for Nftables {
 /// nft applies a script atomically, so packets are filtered by the old
 /// ruleset until the whole new one is in place. With `previous` known, the
 /// table is kept and only its rules are replaced, which preserves the named
-/// counters of rules present before and after. Otherwise the table is
+/// counters and rate limiters of rules present before and after. Otherwise the table is
 /// recreated, clearing whatever an earlier run left behind.
 fn transaction(table: &str, body: &str, objects: &Objects, previous: Option<&Objects>) -> String {
     // `add table` first so the `delete` below cannot fail on a missing table
@@ -167,6 +172,13 @@ fn transaction(table: &str, body: &str, objects: &Objects, previous: Option<&Obj
             }
             for counter in previous.counters.difference(&objects.counters) {
                 script += &format!("delete counter inet {} {}\n", table, counter);
+            }
+            // nft keeps an existing limiter as it is, so one whose rate
+            // changed has to be deleted for the new rate to take effect
+            for (limit, rate) in &previous.limits {
+                if objects.limits.get(limit) != Some(rate) {
+                    script += &format!("delete limit inet {} {}\n", table, limit);
+                }
             }
         }
     }
@@ -212,11 +224,17 @@ fn render_ruleset(table: &str, rules: &[Rule]) -> Result<(String, Objects), NftE
                 // lower-precedence rules.
                 let matched = counter(MATCH_COUNTER_SUFFIX);
                 let dropped = counter(DROP_COUNTER_SUFFIX);
+                let limit = format!("{}{}", id, LIMIT_SUFFIX);
+                script.push_str(&format!(
+                    "add limit inet {} {} {{ rate over {} }}\n",
+                    table, limit, rate
+                ));
                 script.push_str(&format!("add chain inet {} {}\n", table, id));
                 script.push_str(&format!(
-                    "add rule inet {} {} limit rate over {} {} drop\n",
-                    table, id, rate, dropped
+                    "add rule inet {} {} limit name \"{}\" {} drop\n",
+                    table, id, limit, dropped
                 ));
+                objects.limits.insert(limit, rate);
                 script.push_str(&format!("add rule inet {} {} {}accept\n", table, id, mark));
                 objects.chains.insert(id.clone());
                 format!("{} goto {}", matched, id)
@@ -331,10 +349,19 @@ fn render_matches(rule: &Rule) -> Result<Vec<String>, NftError> {
         alternatives = product(alternatives, options)?;
     }
     if let Some(tests) = &m.fragment {
-        let options = tests
-            .iter()
-            .map(|test| fragment_expr(m.family, test))
-            .collect::<Result<_, _>>()?;
+        let mut options: Vec<String> = Vec::new();
+        for test in tests {
+            for option in fragment_alternatives(m.family, test) {
+                if !options.contains(&option) {
+                    options.push(option);
+                }
+            }
+        }
+        if options.is_empty() {
+            return Err(NftError::Unsupported(
+                "fragment component that no packet can satisfy".to_string(),
+            ));
+        }
         alternatives = product(alternatives, options)?;
     }
 
@@ -407,53 +434,110 @@ fn tcp_flags_expr(test: &BitMatch) -> Result<String, NftError> {
     ))
 }
 
-/// Fragment bits are derived state, not header bits, so each one maps to its
-/// own test on the fragment offset / more-fragments fields
-fn fragment_expr(family: Family, test: &BitMatch) -> Result<String, NftError> {
-    let mut statements: Vec<&str> = Vec::new();
+/// The fragmentation states a packet can be in. The FlowSpec fragment bits
+/// are facts about this state, not header bits (RFC 8955 Section 4.2.2.12):
+/// IsF = "a fragment other than the first", FF = "first", LF = "last".
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FragState {
+    /// Not fragmented: offset 0, no more fragments
+    Whole,
+    /// Offset 0, more fragments
+    First,
+    /// Offset not 0, more fragments
+    Middle,
+    /// Offset not 0, no more fragments
+    Last,
+}
 
-    for bit in [
-        FRAG_DONT_FRAGMENT,
-        FRAG_IS_FRAGMENT,
-        FRAG_FIRST_FRAGMENT,
-        FRAG_LAST_FRAGMENT,
-    ] {
-        if test.mask & bit == 0 {
-            continue;
+impl FragState {
+    const ALL: [FragState; 4] = [Self::Whole, Self::First, Self::Middle, Self::Last];
+
+    /// The IsF/FF/LF bits a packet in this state has
+    fn bits(self) -> u16 {
+        match self {
+            Self::Whole => 0,
+            Self::First => FRAG_FIRST_FRAGMENT,
+            Self::Middle => FRAG_IS_FRAGMENT,
+            Self::Last => FRAG_IS_FRAGMENT | FRAG_LAST_FRAGMENT,
         }
-        let set = test.value & bit != 0;
-        let statement = match (family, bit, set) {
-            // IPv4: frag-off is flags (DF 0x4000, MF 0x2000) + 13-bit offset
-            (Family::Ipv4, FRAG_DONT_FRAGMENT, true) => "ip frag-off & 0x4000 != 0",
-            (Family::Ipv4, FRAG_DONT_FRAGMENT, false) => "ip frag-off & 0x4000 == 0",
-            (Family::Ipv4, FRAG_IS_FRAGMENT, true) => "ip frag-off & 0x1fff != 0",
-            (Family::Ipv4, FRAG_IS_FRAGMENT, false) => "ip frag-off & 0x1fff == 0",
-            (Family::Ipv4, FRAG_FIRST_FRAGMENT, true) => "ip frag-off & 0x3fff == 0x2000",
-            (Family::Ipv4, FRAG_FIRST_FRAGMENT, false) => "ip frag-off & 0x3fff != 0x2000",
-            (Family::Ipv4, FRAG_LAST_FRAGMENT, true) => {
-                "ip frag-off & 0x1fff != 0 ip frag-off & 0x2000 == 0"
-            }
-            // IPv6: fields of the fragment extension header, which is only
-            // present on fragments
-            (Family::Ipv6, FRAG_IS_FRAGMENT, true) => "frag frag-off != 0",
-            (Family::Ipv6, FRAG_FIRST_FRAGMENT, true) => "frag frag-off 0 frag more-fragments 1",
-            (Family::Ipv6, FRAG_LAST_FRAGMENT, true) => {
-                "frag frag-off != 0 frag more-fragments 0"
-            }
-            // "Not a last fragment" (IPv4) and every negated IPv6 test are
-            // an OR of two conditions, which one nft rule cannot express
-            _ => {
-                return Err(NftError::Unsupported(format!(
-                    "fragment test for bit 0x{:02x} {}",
-                    bit,
-                    if set { "set" } else { "clear" }
-                )))
-            }
+    }
+}
+
+/// nft statements selecting a set of fragment states, widest sets first.
+/// A set may need several rules, hence a list per entry.
+type FragCover = (&'static [FragState], &'static [&'static str]);
+
+/// IPv4: `ip frag-off` is DF (0x4000), MF (0x2000) and a 13-bit offset
+const FRAG_COVERS_V4: &[FragCover] = &[
+    (&[FragState::Middle, FragState::Last], &["ip frag-off & 0x1fff != 0"]),
+    (&[FragState::Whole, FragState::First], &["ip frag-off & 0x1fff == 0"]),
+    (&[FragState::First, FragState::Middle], &["ip frag-off & 0x2000 != 0"]),
+    (&[FragState::Whole, FragState::Last], &["ip frag-off & 0x2000 == 0"]),
+    (&[FragState::Whole], &["ip frag-off & 0x3fff == 0"]),
+    (&[FragState::First], &["ip frag-off & 0x3fff == 0x2000"]),
+    (&[FragState::Middle], &["ip frag-off & 0x1fff != 0 ip frag-off & 0x2000 != 0"]),
+    (&[FragState::Last], &["ip frag-off & 0x1fff != 0 ip frag-off & 0x2000 == 0"]),
+];
+
+/// IPv6: the fragment extension header, present only on fragments. A whole
+/// packet either lacks it or carries an "atomic" one (offset 0, M 0).
+const FRAG_COVERS_V6: &[FragCover] = &[
+    (&[FragState::Middle, FragState::Last], &["frag frag-off != 0"]),
+    (&[FragState::Whole, FragState::First], &["exthdr frag missing", "frag frag-off 0"]),
+    (&[FragState::First, FragState::Middle], &["frag more-fragments 1"]),
+    (&[FragState::Whole, FragState::Last], &["exthdr frag missing", "frag more-fragments 0"]),
+    (&[FragState::Whole], &["exthdr frag missing", "frag frag-off 0 frag more-fragments 0"]),
+    (&[FragState::First], &["frag frag-off 0 frag more-fragments 1"]),
+    (&[FragState::Middle], &["frag frag-off != 0 frag more-fragments 1"]),
+    (&[FragState::Last], &["frag frag-off != 0 frag more-fragments 0"]),
+];
+
+/// Render one fragment bit test as alternative statement lists.
+///
+/// The test is evaluated against each fragmentation state, and the states
+/// that pass are selected with as few statements as possible. An empty
+/// result means no packet can pass; one empty string means every packet does.
+fn fragment_alternatives(family: Family, test: &BitMatch) -> Vec<String> {
+    let state_bits = FRAG_IS_FRAGMENT | FRAG_FIRST_FRAGMENT | FRAG_LAST_FRAGMENT;
+    let passes = |state: &FragState| {
+        (state.bits() & test.mask & state_bits) == (test.value & state_bits)
+    };
+    let mut remaining: Vec<FragState> = FragState::ALL.into_iter().filter(passes).collect();
+    let allowed = remaining.clone();
+
+    let mut options: Vec<String> = Vec::new();
+    if allowed.len() == FragState::ALL.len() {
+        options.push(String::new());
+    } else {
+        let covers = match family {
+            Family::Ipv4 => FRAG_COVERS_V4,
+            Family::Ipv6 => FRAG_COVERS_V6,
         };
-        statements.push(statement);
+        for (states, statements) in covers {
+            // Use a cover only if it stays inside the allowed states and
+            // every state in it is still needed
+            if states.iter().all(|s| allowed.contains(s) && remaining.contains(s)) {
+                remaining.retain(|s| !states.contains(s));
+                options.extend(statements.iter().map(|s| s.to_string()));
+            }
+        }
     }
 
-    Ok(statements.join(" "))
+    // DF is an independent IPv4 header bit
+    if family == Family::Ipv4 && test.mask & FRAG_DONT_FRAGMENT != 0 {
+        let df = match test.value & FRAG_DONT_FRAGMENT != 0 {
+            true => "ip frag-off & 0x4000 != 0",
+            false => "ip frag-off & 0x4000 == 0",
+        };
+        for option in &mut options {
+            *option = match option.is_empty() {
+                true => df.to_string(),
+                false => format!("{} {}", option, df),
+            };
+        }
+    }
+
+    options
 }
 
 #[cfg(test)]
@@ -599,9 +683,31 @@ mod tests {
             nft4(&[0x0c, 0x81, 0x08]),
             ["meta nfproto ipv4 ip frag-off & 0x1fff != 0 ip frag-off & 0x2000 == 0"]
         );
-        // not last-fragment cannot be expressed: refuse rather than broaden
+        // not last-fragment: whole or first (offset 0), or a middle fragment
+        assert_eq!(
+            nft4(&[0x0c, 0x82, 0x08]),
+            [
+                "meta nfproto ipv4 ip frag-off & 0x1fff == 0",
+                "meta nfproto ipv4 ip frag-off & 0x1fff != 0 ip frag-off & 0x2000 != 0",
+            ]
+        );
+        // not-a-fragment (none of IsF, FF, LF)
+        assert_eq!(
+            nft4(&[0x0c, 0x82, 0x0e]),
+            ["meta nfproto ipv4 ip frag-off & 0x3fff == 0"]
+        );
+        // dont-fragment alone, and combined with first-fragment
+        assert_eq!(
+            nft4(&[0x0c, 0x81, 0x01]),
+            ["meta nfproto ipv4 ip frag-off & 0x4000 != 0"]
+        );
+        assert_eq!(
+            nft4(&[0x0c, 0x81, 0x05]),
+            ["meta nfproto ipv4 ip frag-off & 0x3fff == 0x2000 ip frag-off & 0x4000 != 0"]
+        );
+        // first AND last at once is impossible
         assert!(matches!(
-            nft(Afi::Ipv4, &[0x0c, 0x82, 0x08]),
+            nft(Afi::Ipv4, &[0x0c, 0x81, 0x0c]),
             Err(NftError::Unsupported(_))
         ));
     }
@@ -624,11 +730,22 @@ mod tests {
             nft6(&[0x0c, 0x81, 0x04]),
             ["meta nfproto ipv6 frag frag-off 0 frag more-fragments 1"]
         );
-        // "not a fragment" would need "no fragment header OR offset 0"
-        assert!(matches!(
-            nft(Afi::Ipv6, &[0x0c, 0x82, 0x02]),
-            Err(NftError::Unsupported(_))
-        ));
+        // not is-fragment: no fragment header at all, or offset 0
+        assert_eq!(
+            nft6(&[0x0c, 0x82, 0x02]),
+            [
+                "meta nfproto ipv6 exthdr frag missing",
+                "meta nfproto ipv6 frag frag-off 0",
+            ]
+        );
+        // not-a-fragment: no header, or an atomic fragment
+        assert_eq!(
+            nft6(&[0x0c, 0x82, 0x0e]),
+            [
+                "meta nfproto ipv6 exthdr frag missing",
+                "meta nfproto ipv6 frag frag-off 0 frag more-fragments 0",
+            ]
+        );
     }
 
     #[test]
@@ -665,10 +782,11 @@ mod tests {
             [
                 "add counter inet t A_m",
                 "add counter inet t A_d",
+                "add limit inet t A_l { rate over 1000 bytes/second }",
                 "add chain inet t A",
                 // One limiter shared by both alternatives; under the limit
                 // the packet is marked and accepted
-                "add rule inet t A limit rate over 1000 bytes/second counter name \"A_d\" drop",
+                "add rule inet t A limit name \"A_l\" counter name \"A_d\" drop",
                 "add rule inet t A ip dscp set 46 accept",
                 "add rule inet t filter meta nfproto ipv4 meta l4proto { 6, 17 } th dport 53 counter name \"A_m\" goto A comment \"A\"",
                 "add rule inet t filter meta nfproto ipv4 meta l4proto { 6, 17 } th sport 53 counter name \"A_m\" goto A comment \"A\"",
@@ -681,12 +799,12 @@ mod tests {
     fn test_ruleset_rate_units() {
         // A rate below 1 byte/s is not rounded down to the invalid "over 0"
         let (script, _) = ruleset(&[rule(Afi::Ipv4, &[0x03, 0x81, 0x11], &rate_bytes(0.5))]);
-        assert!(script[3].contains("limit rate over 1 bytes/second"));
+        assert!(script[2].contains("rate over 1 bytes/second"));
 
         let mut packets = vec![0x80, 0x0c, 0, 0];
         packets.extend_from_slice(&50.0f32.to_be_bytes());
         let (script, _) = ruleset(&[rule(Afi::Ipv4, &[0x03, 0x81, 0x11], &packets)]);
-        assert!(script[3].contains("limit rate over 50/second"));
+        assert!(script[2].contains("rate over 50/second"));
     }
 
     #[test]
@@ -714,13 +832,22 @@ mod tests {
     #[test]
     fn test_transaction_keeps_table_and_deletes_stale_objects() {
         let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect();
+        let limits = |entries: &[(&str, &str)]| {
+            entries
+                .iter()
+                .map(|(name, rate)| (name.to_string(), rate.to_string()))
+                .collect()
+        };
         let previous = Objects {
             chains: set(&["old", "kept"]),
             counters: set(&["old_m", "old_d", "kept_m"]),
+            limits: limits(&[("same_l", "10/second"), ("changed_l", "10/second"), ("old_l", "5/second")]),
         };
         let current = Objects {
             chains: set(&["kept"]),
             counters: set(&["kept_m", "new_d"]),
+            // same_l keeps its bucket; changed_l must be recreated
+            limits: limits(&[("same_l", "10/second"), ("changed_l", "20/second")]),
         };
         assert_eq!(
             transaction("t", "BODY\n", &current, Some(&previous)),
@@ -729,6 +856,8 @@ mod tests {
              delete chain inet t old\n\
              delete counter inet t old_d\n\
              delete counter inet t old_m\n\
+             delete limit inet t changed_l\n\
+             delete limit inet t old_l\n\
              BODY\n"
         );
     }
@@ -747,9 +876,10 @@ mod tests {
     #[test]
     fn test_check_rejects_inexpressible_rule() {
         let backend = Nftables::new(true);
-        let not_last_fragment = rule(Afi::Ipv4, &[0x0c, 0x82, 0x08], &DISCARD);
+        // A flag bit above the low 8 that nft's `tcp flags` covers
+        let high_flag_bit = rule(Afi::Ipv4, &[0x09, 0x91, 0x01, 0x00], &DISCARD);
         assert!(matches!(
-            backend.check(&not_last_fragment),
+            backend.check(&high_flag_bit),
             Err(NftError::Unsupported(_))
         ));
     }
