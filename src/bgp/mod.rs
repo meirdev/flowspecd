@@ -16,7 +16,23 @@ pub const AS_TRANS: u16 = 23456;
 /// Optional parameter type carrying capabilities (RFC 5492)
 const OPT_PARAM_CAPABILITIES: u8 = 2;
 const CAP_MULTIPROTOCOL: u8 = 1;
+const CAP_ROUTE_REFRESH: u8 = 2;
+const CAP_GRACEFUL_RESTART: u8 = 64;
 const CAP_FOUR_OCTET_AS: u8 = 65;
+
+/// Graceful Restart capability, Restart Flags (top four bits of the first
+/// two octets): the speaker has restarted (RFC 4724 Section 3)
+const GR_FLAG_RESTARTED: u16 = 0x8000;
+/// ...and it applies Graceful Restart to NOTIFICATIONs (RFC 8538 Section 2)
+const GR_FLAG_NOTIFICATION: u16 = 0x4000;
+/// The remaining twelve bits are the Restart Time in seconds
+pub const GR_MAX_RESTART_TIME: u16 = 0x0FFF;
+/// Per-family flag: forwarding state was preserved
+const GR_FAMILY_FORWARDING: u8 = 0x80;
+
+/// Cease subcode: the session is to be fully terminated even where
+/// NOTIFICATIONs are otherwise graceful (RFC 8538 Section 3)
+pub const CEASE_HARD_RESET: u8 = 9;
 const BGP_MARKER: [u8; 16] = [0xFF; 16];
 pub const BGP_HEADER_LEN: usize = 19;
 /// Maximum BGP message length (RFC 4271 Section 4.1)
@@ -56,6 +72,8 @@ pub enum MessageType {
     Update = 2,
     Notification = 3,
     Keepalive = 4,
+    /// RFC 2918
+    RouteRefresh = 5,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, DekuRead, DekuWrite)]
@@ -299,12 +317,54 @@ pub struct PeerCapabilities {
     pub families: Vec<(u16, u8)>,
     /// AS number from the 4-octet AS capability, if advertised
     pub four_octet_as: Option<u32>,
+    /// The peer handles ROUTE-REFRESH messages (RFC 2918)
+    pub route_refresh: bool,
+    pub graceful_restart: Option<GracefulRestart>,
 }
 
 impl PeerCapabilities {
     pub fn supports(&self, afi: Afi, safi: Safi) -> bool {
         self.families.contains(&(afi as u16, safi as u8))
     }
+}
+
+/// A received Graceful Restart capability (RFC 4724 Section 3)
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GracefulRestart {
+    /// R bit: the peer has restarted
+    pub restarted: bool,
+    /// N bit: NOTIFICATIONs are handled gracefully (RFC 8538)
+    pub notification: bool,
+    /// How long the peer expects to take to come back, in seconds
+    pub restart_time: u16,
+    /// (AFI, SAFI, forwarding state preserved)
+    pub families: Vec<(u16, u8, bool)>,
+}
+
+impl GracefulRestart {
+    /// The peer does Graceful Restart for this family
+    pub fn covers(&self, afi: Afi, safi: Safi) -> bool {
+        self.families
+            .iter()
+            .any(|(a, s, _)| (*a, *s) == (afi as u16, safi as u8))
+    }
+
+    /// ...and reports that its forwarding state for it was preserved
+    pub fn preserved(&self, afi: Afi, safi: Safi) -> bool {
+        self.families
+            .iter()
+            .any(|(a, s, forwarding)| (*a, *s) == (afi as u16, safi as u8) && *forwarding)
+    }
+}
+
+/// What this speaker offers in its OPEN beyond the FlowSpec families
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpenOptions {
+    /// Advertise Graceful Restart with this Restart Time in seconds
+    pub graceful_restart_time: Option<u16>,
+    /// This is the first session since the process started: set the R bit
+    /// and do not claim that state from before was preserved
+    pub restarted: bool,
 }
 
 /// OPEN message validation error (RFC 4271 Section 6.2)
@@ -346,10 +406,44 @@ impl Open {
     /// Only the FlowSpec families are advertised: this speaker has no use
     /// for unicast routes and should not be sent them.
     pub fn with_flowspec(my_as: u32, hold_time: u16, bgp_id: u32) -> Self {
+        Self::build(my_as, hold_time, bgp_id, &OpenOptions::default())
+    }
+
+    /// Create the OPEN this speaker sends: IPv4/IPv6 FlowSpec, 4-octet AS,
+    /// Route Refresh, and Graceful Restart if `options` asks for it
+    pub fn build(my_as: u32, hold_time: u16, bgp_id: u32, options: &OpenOptions) -> Self {
         let mut opt_params = vec![];
         opt_params.extend(Capability::ipv4_flowspec().to_opt_param());
         opt_params.extend(Capability::ipv6_flowspec().to_opt_param());
+        opt_params.extend(Capability::RouteRefresh.to_opt_param());
         opt_params.extend(Capability::FourOctetAs { asn: my_as }.to_opt_param());
+
+        if let Some(restart_time) = options.graceful_restart_time {
+            let mut flags = GR_FLAG_NOTIFICATION;
+            if options.restarted {
+                flags |= GR_FLAG_RESTARTED;
+            }
+            // The routes this speaker advertises are the ones injected by
+            // its operator, which it still holds unless it has restarted
+            let family_flags = if options.restarted {
+                0
+            } else {
+                GR_FAMILY_FORWARDING
+            };
+            let mut value = (flags | restart_time.min(GR_MAX_RESTART_TIME))
+                .to_be_bytes()
+                .to_vec();
+            for afi in [Afi::Ipv4, Afi::Ipv6] {
+                value.extend_from_slice(&(afi as u16).to_be_bytes());
+                value.push(Safi::FlowSpec as u8);
+                value.push(family_flags);
+            }
+            let mut capability = vec![CAP_GRACEFUL_RESTART, value.len() as u8];
+            capability.extend(value);
+            opt_params.push(OPT_PARAM_CAPABILITIES);
+            opt_params.push(capability.len() as u8);
+            opt_params.extend(capability);
+        }
 
         Self {
             version: BGP_VERSION,
@@ -390,6 +484,27 @@ impl Open {
                     }
                     (CAP_FOUR_OCTET_AS, [a, b, c, d]) => {
                         caps.four_octet_as = Some(u32::from_be_bytes([*a, *b, *c, *d]));
+                    }
+                    (CAP_ROUTE_REFRESH, []) => caps.route_refresh = true,
+                    // Flags and Restart Time, then four octets per family.
+                    // The last instance wins (RFC 4724 Section 3).
+                    (CAP_GRACEFUL_RESTART, [hi, lo, families @ ..]) => {
+                        let head = u16::from_be_bytes([*hi, *lo]);
+                        caps.graceful_restart = Some(GracefulRestart {
+                            restarted: head & GR_FLAG_RESTARTED != 0,
+                            notification: head & GR_FLAG_NOTIFICATION != 0,
+                            restart_time: head & GR_MAX_RESTART_TIME,
+                            families: families
+                                .chunks_exact(4)
+                                .map(|f| {
+                                    (
+                                        u16::from_be_bytes([f[0], f[1]]),
+                                        f[2],
+                                        f[3] & GR_FAMILY_FORWARDING != 0,
+                                    )
+                                })
+                                .collect(),
+                        });
                     }
                     _ => {}
                 }
@@ -569,6 +684,70 @@ mod tests {
         assert!(!caps.supports(Afi::Ipv4, Safi::Unicast));
         assert_eq!(caps.four_octet_as, Some(65001));
         assert_eq!(open.asn(), 65001);
+    }
+
+    #[test]
+    fn test_open_graceful_restart_capability() {
+        // Not offered unless asked for
+        assert_eq!(Open::with_flowspec(65001, 180, 1).capabilities().graceful_restart, None);
+        assert!(Open::with_flowspec(65001, 180, 1).capabilities().route_refresh);
+
+        let offer = |restarted| {
+            Open::build(
+                65001,
+                180,
+                1,
+                &OpenOptions {
+                    graceful_restart_time: Some(120),
+                    restarted,
+                },
+            )
+        };
+
+        // A reconnect: no R bit, and the routes we hold are still there
+        let open = offer(false);
+        let (_, parsed) = Open::from_bytes((&open.to_bytes().unwrap(), 0)).unwrap();
+        let gr = parsed.capabilities().graceful_restart.unwrap();
+        assert!(!gr.restarted);
+        assert!(gr.notification);
+        assert_eq!(gr.restart_time, 120);
+        assert_eq!(gr.families, vec![(1, 133, true), (2, 133, true)]);
+        assert!(gr.covers(Afi::Ipv6, Safi::FlowSpec) && gr.preserved(Afi::Ipv6, Safi::FlowSpec));
+        assert!(!gr.covers(Afi::Ipv4, Safi::Unicast));
+
+        // First session after a start: R bit, nothing preserved
+        let gr = offer(true).capabilities().graceful_restart.unwrap();
+        assert!(gr.restarted);
+        assert!(gr.covers(Afi::Ipv4, Safi::FlowSpec));
+        assert!(!gr.preserved(Afi::Ipv4, Safi::FlowSpec));
+    }
+
+    #[test]
+    fn test_graceful_restart_capability_parsing() {
+        let with_cap = |cap: &[u8]| {
+            let mut open = Open::new(65002, 90, 0x0A000002);
+            open.opt_params = vec![2, cap.len() as u8];
+            open.opt_params.extend_from_slice(cap);
+            open.capabilities().graceful_restart
+        };
+
+        // R and N set, time 0xFFF, one family with F
+        let gr = with_cap(&[64, 6, 0xCF, 0xFF, 0, 1, 133, 0x80]).unwrap();
+        assert!(gr.restarted && gr.notification);
+        assert_eq!(gr.restart_time, 4095);
+        assert_eq!(gr.families, vec![(1, 133, true)]);
+
+        // No families: a helper-only peer
+        let gr = with_cap(&[64, 2, 0x00, 0x78]).unwrap();
+        assert_eq!((gr.restart_time, gr.families.len()), (120, 0));
+        assert!(!gr.restarted && !gr.notification);
+
+        // The last instance wins
+        let gr = with_cap(&[64, 2, 0x00, 0x0A, 64, 2, 0x00, 0x14]).unwrap();
+        assert_eq!(gr.restart_time, 20);
+
+        // Too short to hold flags and time: not a capability
+        assert_eq!(with_cap(&[64, 1, 0x00]), None);
     }
 
     #[test]

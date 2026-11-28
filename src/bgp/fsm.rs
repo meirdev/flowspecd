@@ -12,9 +12,10 @@ use super::command::PipeCommand;
 use super::flowspec::{FlowSpecNlri, TrafficAction};
 use super::session::{Message, Session, SessionError};
 use super::update_builder::{PathContext, UpdateBuilder};
+use super::update_builder::end_of_rib;
 use super::{
-    ErrorCode, Notification, Open, PeerCapabilities, Safi, Update, BGP_HEADER_LEN,
-    BGP_MAX_MESSAGE_LEN,
+    Afi, ErrorCode, Notification, Open, OpenOptions, PeerCapabilities, Safi, Update,
+    BGP_HEADER_LEN, BGP_MAX_MESSAGE_LEN, CEASE_HARD_RESET,
 };
 
 /// Action for a locally announced route given without `then`: discard
@@ -109,6 +110,12 @@ pub enum FsmEvent {
     // === Command Events ===
     /// Command received from named pipe
     CommandReceived(PipeCommand),
+
+    // === Extensions ===
+    /// ROUTE-REFRESH message received (RFC 2918)
+    RouteRefreshMsg { afi: u16, safi: u8 },
+    /// The time set with [`Fsm::set_wakeup`] has come
+    Wakeup,
 }
 
 impl std::fmt::Display for FsmEvent {
@@ -131,6 +138,8 @@ impl std::fmt::Display for FsmEvent {
             FsmEvent::UpdateMsg(_) => write!(f, "UpdateMsg"),
             FsmEvent::UpdateMsgErr { .. } => write!(f, "UpdateMsgErr"),
             FsmEvent::CommandReceived(_) => write!(f, "CommandReceived"),
+            FsmEvent::RouteRefreshMsg { .. } => write!(f, "RouteRefreshMsg"),
+            FsmEvent::Wakeup => write!(f, "Wakeup"),
         }
     }
 }
@@ -167,6 +176,26 @@ pub enum FsmAction {
         announce: Option<(FlowSpecNlri, TrafficAction)>,
         withdraw: Option<FlowSpecNlri>,
     },
+    /// The peer asked for our routes of this family again
+    ResendLocalRoutes { afi: u16, safi: u8 },
+    /// Ask the peer for its FlowSpec routes again
+    RequestRefresh,
+    /// The time set with [`Fsm::set_wakeup`] has come
+    Wakeup,
+}
+
+/// Why and how an established session ended
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionDown {
+    /// What the peer had advertised
+    pub peer: PeerCapabilities,
+    /// The way it ended allows the peer's routes to be retained under
+    /// Graceful Restart: the connection was lost, or a NOTIFICATION other
+    /// than a Hard Reset was exchanged with a peer that handles those
+    /// gracefully (RFC 4724 Section 4.2, RFC 8538 Section 4)
+    pub graceful: bool,
+    /// Both sides set the N bit (RFC 8538)
+    pub notification_graceful: bool,
 }
 
 /// FSM error types
@@ -199,6 +228,8 @@ pub struct FsmConfig {
     pub connect_retry_time: Duration,
     /// Initial hold time before OPEN received (default: 240 seconds / 4 minutes)
     pub initial_hold_time: Duration,
+    /// Restart Time to advertise for Graceful Restart; `None` disables it
+    pub graceful_restart_time: Option<u16>,
 }
 
 impl FsmConfig {
@@ -212,6 +243,7 @@ impl FsmConfig {
             listen_addr: None,
             connect_retry_time: Duration::from_secs(120),
             initial_hold_time: Duration::from_secs(240),
+            graceful_restart_time: None,
         }
     }
 
@@ -356,6 +388,20 @@ pub struct Fsm {
 
     /// Set once a shutdown command has been received
     shutdown_requested: bool,
+
+    /// No session has been established since the process started. Sent as
+    /// the Restart State bit of the Graceful Restart capability.
+    restarted: bool,
+
+    /// How the last established session ended, until taken
+    session_down: Option<SessionDown>,
+
+    /// A connection the peer opened while the previous one still looked
+    /// alive; it becomes the next session (RFC 4724 Section 4.2)
+    pending_stream: Option<TcpStream>,
+
+    /// When to return [`FsmAction::Wakeup`] to the caller
+    wakeup: Option<tokio::time::Instant>,
 }
 
 impl Fsm {
@@ -375,6 +421,10 @@ impl Fsm {
             command_rx: None,
             local_routes: HashMap::new(),
             shutdown_requested: false,
+            restarted: true,
+            session_down: None,
+            pending_stream: None,
+            wakeup: None,
         }
     }
 
@@ -388,6 +438,70 @@ impl Fsm {
         self.shutdown_requested
     }
 
+    /// How the last established session ended. Returns it once.
+    pub fn take_session_down(&mut self) -> Option<SessionDown> {
+        self.session_down.take()
+    }
+
+    /// True if the peer has already opened the connection for the next
+    /// session, so there is no reason to wait before starting it
+    pub fn has_pending_connection(&self) -> bool {
+        self.pending_stream.is_some()
+    }
+
+    /// Have [`Fsm::run_once`] return [`FsmAction::Wakeup`] at `deadline`.
+    /// This lets the caller keep a timer of its own without cancelling a
+    /// run in progress, which could be in the middle of sending a message.
+    pub fn set_wakeup(&mut self, deadline: Option<tokio::time::Instant>) {
+        self.wakeup = deadline;
+    }
+
+    /// Both sides advertised Graceful Restart with the N bit (RFC 8538)
+    fn notification_graceful(&self) -> bool {
+        self.config.graceful_restart_time.is_some()
+            && self
+                .peer_open
+                .as_ref()
+                .and_then(|open| open.capabilities().graceful_restart)
+                .is_some_and(|gr| gr.notification)
+    }
+
+    /// Record how an established session is ending. Called before the
+    /// transition, while the peer's OPEN is still at hand.
+    fn note_session_down(&mut self, event: &FsmEvent) {
+        let Some(peer_open) = self.peer_open.as_ref() else {
+            return;
+        };
+        let peer = peer_open.capabilities();
+        let notification_graceful = self.notification_graceful();
+        let ours = self.config.graceful_restart_time.is_some();
+
+        let graceful = ours
+            && peer.graceful_restart.is_some()
+            && match event {
+                // Plain loss of the connection is always graceful
+                FsmEvent::TcpConnectionFails => true,
+                // The operator stopping the session never is
+                FsmEvent::ManualStop | FsmEvent::CommandReceived(PipeCommand::Shutdown) => false,
+                // A Hard Reset from the peer never is
+                FsmEvent::NotifMsg(n)
+                    if n.error_code == ErrorCode::Cease && n.error_subcode == CEASE_HARD_RESET =>
+                {
+                    false
+                }
+                // Anything else ends with a NOTIFICATION one way or the
+                // other (hold timer, protocol error), which is graceful
+                // only if both sides said so
+                _ => notification_graceful,
+            };
+
+        self.session_down = Some(SessionDown {
+            peer,
+            graceful,
+            notification_graceful,
+        });
+    }
+
     /// Announce every locally injected route to the peer. Called when a
     /// session is established, so routes injected earlier (or before a
     /// reconnect) are not lost.
@@ -398,6 +512,16 @@ impl Fsm {
         let peer = PeerInfo::new(&self.config, peer);
         for (nlri, action) in &self.local_routes {
             send_flowspec(session, &peer, Some((nlri, action)), None).await?;
+        }
+
+        // End-of-RIB for each family, also when there was nothing to send:
+        // a peer that kept our routes across a restart drops the ones we
+        // did not repeat when it sees this (RFC 4724 Section 4)
+        for afi in [Afi::Ipv4, Afi::Ipv6] {
+            if peer.capabilities.supports(afi, Safi::FlowSpec) {
+                debug!("Sending End-of-RIB for {:?} FlowSpec", afi);
+                session.send_update(end_of_rib(afi)).await?;
+            }
         }
         Ok(())
     }
@@ -504,8 +628,27 @@ impl Fsm {
     /// Process an event and return the resulting action
     pub fn handle_event(&mut self, event: FsmEvent) -> FsmAction {
         let old_state = self.state;
+        // Only these leave the session as it is; anything else ends it
+        let keeps_session = matches!(
+            event,
+            FsmEvent::KeepAliveMsg
+                | FsmEvent::UpdateMsg(_)
+                | FsmEvent::KeepaliveTimerExpires
+                | FsmEvent::RouteRefreshMsg { .. }
+                | FsmEvent::Wakeup
+                | FsmEvent::CommandReceived(PipeCommand::FlowSpec(_))
+                | FsmEvent::CommandReceived(PipeCommand::Refresh)
+        );
+        if old_state == FsmState::Established && !keeps_session {
+            self.note_session_down(&event);
+        }
+
         let (next_state, action) = self.transition(event);
         self.state = next_state;
+        if next_state == FsmState::Established {
+            // An event that turned out not to end the session after all
+            self.session_down = None;
+        }
 
         if old_state != next_state {
             info!("State: {} -> {}", old_state, next_state);
@@ -522,7 +665,18 @@ impl Fsm {
         }
 
         match (&self.state, event) {
+            // The caller's timer: nothing changes here
+            (_, FsmEvent::Wakeup) => (self.state, FsmAction::Wakeup),
+
             // === Command Events ===
+            (FsmState::Established, FsmEvent::CommandReceived(PipeCommand::Refresh)) => {
+                (FsmState::Established, FsmAction::RequestRefresh)
+            }
+            (_, FsmEvent::CommandReceived(PipeCommand::Refresh)) => {
+                info!("Session not established; nothing to refresh");
+                (self.state, FsmAction::None)
+            }
+
             // Handle shutdown command in any state - triggers ManualStop
             (_, FsmEvent::CommandReceived(PipeCommand::Shutdown)) => {
                 info!("Shutdown command received");
@@ -835,6 +989,8 @@ impl Fsm {
 
             (FsmState::OpenConfirm, FsmEvent::KeepAliveMsg) => {
                 self.restart_hold_timer();
+                // From here on a new session is a reconnect, not a restart
+                self.restarted = false;
                 (FsmState::Established, FsmAction::SessionEstablished)
             }
 
@@ -894,15 +1050,28 @@ impl Fsm {
             (FsmState::Established, FsmEvent::ManualStop) => {
                 self.stop_all_timers();
                 self.connect_retry_counter = 0;
+                // Where NOTIFICATIONs are graceful, an administrative
+                // shutdown has to say it is final: a Hard Reset carrying
+                // the Cease it stands for (RFC 8538 Sections 3.1, 5.1)
+                let (subcode, data) = if self.notification_graceful() {
+                    (CEASE_HARD_RESET, vec![6, 2])
+                } else {
+                    (2, vec![]) // Administrative Shutdown
+                };
                 (
                     FsmState::Idle,
                     FsmAction::SendNotification {
                         error_code: ErrorCode::Cease,
-                        subcode: 2, // Administrative Shutdown
-                        data: vec![],
+                        subcode,
+                        data,
                     },
                 )
             }
+
+            (FsmState::Established, FsmEvent::RouteRefreshMsg { afi, safi }) => (
+                FsmState::Established,
+                FsmAction::ResendLocalRoutes { afi, safi },
+            ),
 
             (FsmState::Established, FsmEvent::HoldTimerExpires) => {
                 self.stop_all_timers();
@@ -1039,7 +1208,19 @@ impl Fsm {
                     return Ok(FsmEvent::KeepaliveTimerExpires);
                 }
 
-                // Incoming TCP connection (Active state)
+                // The caller's own timer
+                _ = async {
+                    if let Some(deadline) = self.wakeup {
+                        sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    self.wakeup = None;
+                    return Ok(FsmEvent::Wakeup);
+                }
+
+                // Incoming TCP connection
                 result = async {
                     if let Some(ref listener) = self.listener {
                         listener.accept().await
@@ -1048,6 +1229,27 @@ impl Fsm {
                     }
                 } => {
                     match result {
+                        Ok((stream, peer_addr)) if self.session.is_some() => {
+                            // A peer that does Graceful Restart and opens a
+                            // new connection has restarted without the old
+                            // one being torn down: the old one is dead, and
+                            // the new one is used (RFC 4724 Section 4.2)
+                            let peer_does_gr = self.state == FsmState::Established
+                                && self.config.graceful_restart_time.is_some()
+                                && self.peer_open.as_ref().is_some_and(|open| {
+                                    open.capabilities().graceful_restart.is_some()
+                                });
+                            if peer_does_gr {
+                                info!(
+                                    "New connection from {} replaces the established one",
+                                    peer_addr
+                                );
+                                self.pending_stream = Some(stream);
+                                return Ok(FsmEvent::TcpConnectionFails);
+                            }
+                            info!("Refusing a second connection from {}", peer_addr);
+                            drop(stream);
+                        }
                         Ok((stream, peer_addr)) => {
                             info!("Accepted connection from {}", peer_addr);
                             let session = Session::new(
@@ -1057,7 +1259,6 @@ impl Fsm {
                                 self.config.hold_time,
                             );
                             self.session = Some(session);
-                            self.listener = None; // Stop listening after accepting
                             return Ok(FsmEvent::TcpConnectionConfirmed);
                         }
                         Err(e) => {
@@ -1130,6 +1331,9 @@ impl Fsm {
                                 });
                             }
                             return Ok(FsmEvent::UpdateMsg(update));
+                        }
+                        Ok(Message::RouteRefresh { afi, safi }) => {
+                            return Ok(FsmEvent::RouteRefreshMsg { afi, safi });
                         }
                         Ok(Message::Notification(n)) => {
                             // Check if it's a version error
@@ -1213,6 +1417,23 @@ impl Fsm {
             FsmAction::ListenTcp => {
                 // Every path here follows a failed or absent connection
                 self.session = None;
+
+                // The peer may already have opened the next connection
+                if let Some(stream) = self.pending_stream.take() {
+                    self.session = Some(Session::new(
+                        stream,
+                        self.config.my_as,
+                        self.config.bgp_id,
+                        self.config.hold_time,
+                    ));
+                    return Ok(Some(FsmEvent::TcpConnectionConfirmed));
+                }
+
+                // The listener is kept across sessions: connections made
+                // while no session is running wait in its backlog
+                if self.listener.is_some() {
+                    return Ok(None);
+                }
                 if let Some(ref addr) = self.config.listen_addr {
                     info!("Starting TCP listener on {}", addr);
                     match TcpListener::bind(addr).await {
@@ -1233,7 +1454,11 @@ impl Fsm {
             FsmAction::SendOpen => {
                 if let Some(ref mut session) = self.session {
                     debug!("Sending OPEN");
-                    session.send_open().await?;
+                    let options = OpenOptions {
+                        graceful_restart_time: self.config.graceful_restart_time,
+                        restarted: self.restarted,
+                    };
+                    session.send_open(&options).await?;
                 }
                 Ok(None)
             }
@@ -1296,12 +1521,61 @@ impl Fsm {
                 send_flowspec(session, &peer, announce, withdraw.as_ref()).await?;
                 Ok(None)
             }
+
+            FsmAction::ResendLocalRoutes { afi, safi } => {
+                let (Some(session), Some(peer)) = (self.session.as_mut(), self.peer_open.as_ref())
+                else {
+                    return Ok(None);
+                };
+                // A request for a family we did not advertise is ignored
+                // (RFC 2918 Section 4)
+                let family = [Afi::Ipv4, Afi::Ipv6]
+                    .into_iter()
+                    .find(|a| (*a as u16, Safi::FlowSpec as u8) == (afi, safi));
+                let Some(family) = family else {
+                    info!("Ignoring ROUTE-REFRESH for AFI {} SAFI {}", afi, safi);
+                    return Ok(None);
+                };
+
+                info!("Peer asked for {:?} FlowSpec routes again", family);
+                let peer = PeerInfo::new(&self.config, peer);
+                for (nlri, action) in &self.local_routes {
+                    if nlri.afi == family {
+                        send_flowspec(session, &peer, Some((nlri, action)), None).await?;
+                    }
+                }
+                Ok(None)
+            }
+
+            FsmAction::RequestRefresh => {
+                let (Some(session), Some(peer)) = (self.session.as_mut(), self.peer_open.as_ref())
+                else {
+                    return Ok(None);
+                };
+                let capabilities = peer.capabilities();
+                // Only a peer that advertised the capability may be asked
+                if !capabilities.route_refresh {
+                    warn!("Peer does not support ROUTE-REFRESH");
+                    return Ok(None);
+                }
+                for afi in [Afi::Ipv4, Afi::Ipv6] {
+                    if capabilities.supports(afi, Safi::FlowSpec) {
+                        info!("Asking the peer for its {:?} FlowSpec routes again", afi);
+                        session
+                            .send_route_refresh(afi as u16, Safi::FlowSpec as u8)
+                            .await?;
+                    }
+                }
+                Ok(None)
+            }
+
+            // Returned to the caller, like ProcessUpdate
+            FsmAction::Wakeup => Ok(None),
         }
     }
 
     fn release_resources(&mut self) {
         self.session = None;
-        self.listener = None;
         self.peer_open = None;
         self.negotiated_hold_time = None;
     }
@@ -1315,7 +1589,7 @@ impl Fsm {
         // For ProcessUpdate and SessionEstablished, return immediately
         // so the caller can handle them
         match &action {
-            FsmAction::ProcessUpdate(_) | FsmAction::SessionEstablished => {
+            FsmAction::ProcessUpdate(_) | FsmAction::SessionEstablished | FsmAction::Wakeup => {
                 return Ok(action);
             }
             FsmAction::PeerNotification(_) => {
@@ -1536,6 +1810,209 @@ mod tests {
         fsm.handle_event(FsmEvent::TcpConnectionFails);
         assert_eq!(fsm.state(), FsmState::Idle);
         assert_eq!(fsm.local_routes.len(), 1);
+    }
+
+    /// How the peer's OPEN describes its Graceful Restart support
+    #[derive(Clone, Copy)]
+    enum PeerGr {
+        None,
+        /// RFC 4724 only
+        Plain,
+        /// With the N bit of RFC 8538
+        WithNotifications,
+    }
+
+    /// An FSM in Established with Graceful Restart on or off locally
+    fn established(local_gr: bool, peer_gr: PeerGr) -> Fsm {
+        let mut config = test_config();
+        config.graceful_restart_time = local_gr.then_some(120);
+        let mut fsm = Fsm::new(config);
+
+        let mut peer_open = Open::new(65002, 90, 0x0A000002);
+        peer_open.opt_params = match peer_gr {
+            PeerGr::None => vec![],
+            // Restart time 120, IPv4 FlowSpec with the forwarding bit
+            PeerGr::Plain => vec![2, 8, 64, 6, 0x00, 0x78, 0, 1, 133, 0x80],
+            PeerGr::WithNotifications => vec![2, 8, 64, 6, 0x40, 0x78, 0, 1, 133, 0x80],
+        };
+
+        fsm.handle_event(FsmEvent::ManualStart);
+        fsm.handle_event(FsmEvent::TcpConnectionConfirmed);
+        fsm.handle_event(FsmEvent::BgpOpen(peer_open));
+        fsm.handle_event(FsmEvent::KeepAliveMsg);
+        assert_eq!(fsm.state(), FsmState::Established);
+        fsm
+    }
+
+    fn cease(subcode: u8) -> FsmEvent {
+        FsmEvent::NotifMsg(Notification::new(ErrorCode::Cease, subcode))
+    }
+
+    /// Whether the session ending with `event` allows rules to be retained
+    fn graceful(local_gr: bool, peer_gr: PeerGr, event: FsmEvent) -> bool {
+        let mut fsm = established(local_gr, peer_gr);
+        fsm.handle_event(event);
+        assert_eq!(fsm.state(), FsmState::Idle);
+        let down = fsm.take_session_down().expect("the session ended");
+        // It is handed out once
+        assert!(fsm.take_session_down().is_none());
+        down.graceful
+    }
+
+    #[test]
+    fn test_lost_connection_is_graceful_with_a_gr_peer() {
+        assert!(graceful(true, PeerGr::Plain, FsmEvent::TcpConnectionFails));
+        assert!(graceful(true, PeerGr::WithNotifications, FsmEvent::TcpConnectionFails));
+        // Not if the peer does not do Graceful Restart, or we do not
+        assert!(!graceful(true, PeerGr::None, FsmEvent::TcpConnectionFails));
+        assert!(!graceful(false, PeerGr::Plain, FsmEvent::TcpConnectionFails));
+    }
+
+    #[test]
+    fn test_notifications_are_graceful_only_with_the_n_bit() {
+        // RFC 4724: a NOTIFICATION in either direction ends retention
+        assert!(!graceful(true, PeerGr::Plain, cease(6)));
+        assert!(!graceful(true, PeerGr::Plain, FsmEvent::HoldTimerExpires));
+        assert!(!graceful(
+            true,
+            PeerGr::Plain,
+            FsmEvent::UpdateMsgErr {
+                subcode: 1,
+                data: vec![]
+            }
+        ));
+
+        // RFC 8538: with the N bit on both sides they are graceful...
+        assert!(graceful(true, PeerGr::WithNotifications, cease(6)));
+        assert!(graceful(true, PeerGr::WithNotifications, FsmEvent::HoldTimerExpires));
+        assert!(graceful(
+            true,
+            PeerGr::WithNotifications,
+            FsmEvent::UpdateMsgErr {
+                subcode: 1,
+                data: vec![]
+            }
+        ));
+        // ...except a Hard Reset
+        assert!(!graceful(true, PeerGr::WithNotifications, cease(CEASE_HARD_RESET)));
+    }
+
+    #[test]
+    fn test_operator_stop_is_never_graceful() {
+        use crate::bgp::command::PipeCommand;
+        for peer_gr in [PeerGr::Plain, PeerGr::WithNotifications] {
+            assert!(!graceful(true, peer_gr, FsmEvent::ManualStop));
+            assert!(!graceful(
+                true,
+                peer_gr,
+                FsmEvent::CommandReceived(PipeCommand::Shutdown)
+            ));
+        }
+    }
+
+    #[test]
+    fn test_operator_stop_is_a_hard_reset_where_notifications_are_graceful() {
+        let mut fsm = established(true, PeerGr::WithNotifications);
+        let action = fsm.handle_event(FsmEvent::ManualStop);
+        // Cease / Hard Reset, carrying Cease / Administrative Shutdown
+        assert!(matches!(
+            action,
+            FsmAction::SendNotification { error_code: ErrorCode::Cease, subcode: 9, ref data }
+                if data == &[6, 2]
+        ));
+
+        // A peer without the N bit gets the plain Cease
+        let mut fsm = established(true, PeerGr::Plain);
+        assert!(matches!(
+            fsm.handle_event(FsmEvent::ManualStop),
+            FsmAction::SendNotification { error_code: ErrorCode::Cease, subcode: 2, ref data }
+                if data.is_empty()
+        ));
+    }
+
+    #[test]
+    fn test_session_down_reports_the_peer_capabilities() {
+        let mut fsm = established(true, PeerGr::WithNotifications);
+        fsm.handle_event(FsmEvent::TcpConnectionFails);
+        let down = fsm.take_session_down().unwrap();
+        assert!(down.notification_graceful);
+        let gr = down.peer.graceful_restart.unwrap();
+        assert_eq!(gr.restart_time, 120);
+        assert!(gr.preserved(Afi::Ipv4, Safi::FlowSpec));
+        assert!(!gr.covers(Afi::Ipv6, Safi::FlowSpec));
+    }
+
+    #[test]
+    fn test_events_that_keep_the_session_report_nothing() {
+        use crate::bgp::command::{parse_pipe_command, PipeCommand};
+        let mut fsm = established(true, PeerGr::WithNotifications);
+
+        fsm.handle_event(FsmEvent::KeepAliveMsg);
+        fsm.handle_event(FsmEvent::KeepaliveTimerExpires);
+        fsm.handle_event(FsmEvent::Wakeup);
+        fsm.handle_event(FsmEvent::RouteRefreshMsg { afi: 1, safi: 133 });
+        fsm.handle_event(FsmEvent::CommandReceived(PipeCommand::Refresh));
+        fsm.handle_event(FsmEvent::CommandReceived(
+            parse_pipe_command("announce flowspec destination-port =80").unwrap(),
+        ));
+
+        assert_eq!(fsm.state(), FsmState::Established);
+        assert!(fsm.take_session_down().is_none());
+    }
+
+    #[test]
+    fn test_route_refresh() {
+        use crate::bgp::command::PipeCommand;
+        let mut fsm = established(false, PeerGr::None);
+
+        // From the peer: send our routes of that family again
+        let action = fsm.handle_event(FsmEvent::RouteRefreshMsg { afi: 2, safi: 133 });
+        assert!(matches!(
+            action,
+            FsmAction::ResendLocalRoutes { afi: 2, safi: 133 }
+        ));
+        assert_eq!(fsm.state(), FsmState::Established);
+
+        // From the operator: ask the peer
+        let action = fsm.handle_event(FsmEvent::CommandReceived(PipeCommand::Refresh));
+        assert!(matches!(action, FsmAction::RequestRefresh));
+
+        // Without a session there is nobody to ask
+        let mut idle = Fsm::new(test_config());
+        idle.handle_event(FsmEvent::ManualStartWithPassiveTcp);
+        let action = idle.handle_event(FsmEvent::CommandReceived(PipeCommand::Refresh));
+        assert!(matches!(action, FsmAction::None));
+        assert_eq!(idle.state(), FsmState::Active);
+    }
+
+    #[test]
+    fn test_wakeup_changes_nothing() {
+        for state_setup in [false, true] {
+            let mut fsm = if state_setup {
+                established(true, PeerGr::Plain)
+            } else {
+                Fsm::new(test_config())
+            };
+            let before = fsm.state();
+            assert!(matches!(fsm.handle_event(FsmEvent::Wakeup), FsmAction::Wakeup));
+            assert_eq!(fsm.state(), before);
+        }
+    }
+
+    #[test]
+    fn test_restart_state_is_cleared_by_the_first_session() {
+        let mut fsm = Fsm::new(test_config());
+        assert!(fsm.restarted);
+        fsm.handle_event(FsmEvent::ManualStart);
+        fsm.handle_event(FsmEvent::TcpConnectionConfirmed);
+        fsm.handle_event(FsmEvent::BgpOpen(Open::new(65002, 90, 0x0A000002)));
+        // Still the restart until a session is really up
+        assert!(fsm.restarted);
+        fsm.handle_event(FsmEvent::KeepAliveMsg);
+        assert!(!fsm.restarted);
+        // ...and it stays cleared when that session is lost
+        fsm.handle_event(FsmEvent::TcpConnectionFails);
+        assert!(!fsm.restarted);
     }
 
     #[test]

@@ -9,9 +9,19 @@
     peer-as = 65001
   [neighbors.transport.config]
     passive-mode = true
+  # Lets flowspecd keep this peer's rules while a lost session comes back.
+  # Start gobgpd with -r after a restart so it reports its state as kept.
+  [neighbors.graceful-restart.config]
+    enabled = true
+    restart-time = 120
+    notification-enabled = true
   [[neighbors.afi-safis]]
     [neighbors.afi-safis.config]
       afi-safi-name = "ipv4-flowspec"
+    [neighbors.afi-safis.mp-graceful-restart.config]
+      enabled = true
   [[neighbors.afi-safis]]
     [neighbors.afi-safis.config]
       afi-safi-name = "ipv6-flowspec"
+    [neighbors.afi-safis.mp-graceful-restart.config]
+      enabled = true

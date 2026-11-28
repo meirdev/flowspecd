@@ -7,7 +7,8 @@ use tokio::net::TcpStream;
 use super::attributes::PathAttribute;
 use super::flowspec::NlriList;
 use super::{
-    ErrorCode, Header, MessageType, Notification, Open, Update, BGP_HEADER_LEN, BGP_MARKER,
+    ErrorCode, Header, MessageType, Notification, Open, OpenOptions, Update, BGP_HEADER_LEN,
+    BGP_MARKER,
     BGP_MAX_MESSAGE_LEN, BGP_VERSION,
 };
 
@@ -44,6 +45,8 @@ const OPEN_MIN_BODY_LEN: usize = 10;
 const UPDATE_MIN_BODY_LEN: usize = 4;
 /// Fixed part of a NOTIFICATION body: error code + subcode
 const NOTIFICATION_MIN_BODY_LEN: usize = 2;
+/// A ROUTE-REFRESH body: AFI, reserved, SAFI
+const ROUTE_REFRESH_BODY_LEN: usize = 4;
 
 /// Try to decode one BGP message from the front of `buf`.
 ///
@@ -71,6 +74,7 @@ pub fn decode_message(buf: &[u8]) -> Result<Option<(Message, usize)>> {
         2 => body_len >= UPDATE_MIN_BODY_LEN,
         3 => body_len >= NOTIFICATION_MIN_BODY_LEN,
         4 => body_len == 0,
+        5 => body_len == ROUTE_REFRESH_BODY_LEN,
         other => return Err(SessionError::BadType(other)),
     };
     if !length_ok {
@@ -94,6 +98,11 @@ pub fn decode_message(buf: &[u8]) -> Result<Option<(Message, usize)>> {
                 .map_err(|e| SessionError::BadNotification(e.to_string()))?;
             Message::Notification(notification)
         }
+        5 => Message::RouteRefresh {
+            afi: u16::from_be_bytes([body[0], body[1]]),
+            // body[2] is reserved and ignored
+            safi: body[3],
+        },
         _ => Message::Keepalive,
     };
 
@@ -138,6 +147,8 @@ pub enum Message {
     Update(Update),
     Notification(Notification),
     Keepalive,
+    /// RFC 2918: the peer asks for our routes of this family again
+    RouteRefresh { afi: u16, safi: u8 },
 }
 
 #[derive(Debug)]
@@ -161,8 +172,8 @@ impl Session {
         }
     }
 
-    pub async fn send_open(&mut self) -> Result<()> {
-        let open = Open::with_flowspec(self.my_as, self.hold_time, self.bgp_id);
+    pub async fn send_open(&mut self, options: &OpenOptions) -> Result<()> {
+        let open = Open::build(self.my_as, self.hold_time, self.bgp_id, options);
         let body = open.to_bytes()?;
         let header = Header::new(MessageType::Open, body.len() as u16);
 
@@ -207,6 +218,18 @@ impl Session {
         );
         self.stream.write_all(&header.to_bytes()?).await?;
         self.stream.write_all(&body).await?;
+        self.stream.flush().await?;
+        Ok(())
+    }
+
+    /// Ask the peer to send its routes of one family again (RFC 2918)
+    pub async fn send_route_refresh(&mut self, afi: u16, safi: u8) -> Result<()> {
+        let header = Header::new(MessageType::RouteRefresh, ROUTE_REFRESH_BODY_LEN as u16);
+        let [afi_hi, afi_lo] = afi.to_be_bytes();
+
+        debug!("Sending ROUTE-REFRESH for AFI {} SAFI {}", afi, safi);
+        self.stream.write_all(&header.to_bytes()?).await?;
+        self.stream.write_all(&[afi_hi, afi_lo, 0, safi]).await?;
         self.stream.flush().await?;
         Ok(())
     }
@@ -364,6 +387,23 @@ mod tests {
         assert!(matches!(
             decode_message(&header(20, 3)),
             Err(SessionError::BadLength(20))
+        ));
+    }
+
+    #[test]
+    fn test_decode_route_refresh() {
+        let (msg, used) = decode_message(&frame(5, &[0, 2, 0xFF, 133])).unwrap().unwrap();
+        // The reserved octet is ignored
+        assert!(matches!(msg, Message::RouteRefresh { afi: 2, safi: 133 }));
+        assert_eq!(used, 23);
+        // Any other length is malformed
+        assert!(matches!(
+            decode_message(&frame(5, &[0, 2, 0])),
+            Err(SessionError::BadLength(22))
+        ));
+        assert!(matches!(
+            decode_message(&frame(5, &[0, 2, 0, 133, 0])),
+            Err(SessionError::BadLength(24))
         ));
     }
 

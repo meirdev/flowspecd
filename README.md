@@ -10,7 +10,7 @@ A BGP FlowSpec daemon that receives FlowSpec rules via BGP and enforces them wit
 
 ## Features
 
-- **BGP**: RFC 4271 session state machine for a single peer, with 4-octet AS numbers (RFC 6793) and iBGP or eBGP path attributes
+- **BGP**: RFC 4271 session state machine for a single peer, with 4-octet AS numbers (RFC 6793), iBGP or eBGP path attributes, Graceful Restart (RFC 4724, RFC 8538) and Route Refresh (RFC 2918)
 - **FlowSpec support**: IPv4 (RFC 8955) and IPv6 (RFC 8956) FlowSpec
 - **nftables backend**: Enforces the rules in an `inet flowspec` table, replaced atomically on every change and ordered by RFC precedence
 - **XDP backend**: Enforces the same rules in an eBPF program on the receive path of chosen interfaces, before the kernel network stack
@@ -44,13 +44,36 @@ flowspecd --connect 10.0.0.2:179 --my-as 65001 --pipe /tmp/flowspec.pipe
 - `--metrics-address`: Address the metrics server binds to (default: 0.0.0.0)
 - `--log-level`: `off`, `error`, `warn`, `info`, `debug` or `trace` (default: info; `debug` includes message hex dumps). `RUST_LOG` overrides it.
 - `--restart-delay`: Seconds to wait before starting a new session after one ends (default: 5)
+- `--graceful-restart-time`: Graceful Restart: the Restart Time advertised to the peer, in seconds; 0 turns Graceful Restart off (default: 120)
+- `--stale-time`: Graceful Restart: the longest the rules of a lost session are kept, in seconds (default: 180)
 
 ### Lifecycle
 
-- The daemon keeps running when a session ends: it removes the rules learned from that session and starts a new one after `--restart-delay`.
+- The daemon keeps running when a session ends and starts a new one after `--restart-delay`. The rules learned from the ended session are removed, unless Graceful Restart applies (below).
 - On SIGINT/SIGTERM or a `shutdown` command it sends a NOTIFICATION (Cease) to the peer, removes all installed rules and exits.
 - Rules announced through the pipe are remembered and sent again whenever a session is established, including ones given before the first session.
 - After a crash or `kill -9` the rules stay in place until the next start, which begins from an empty table.
+
+### Graceful Restart
+
+Without it there is a gap in filtering from the moment a session drops until the peer is back and has announced its rules again. With Graceful Restart (RFC 4724, RFC 8538), on by default, the rules stay installed across the outage:
+
+1. The session ends. If the peer advertised Graceful Restart, its rules are kept and marked stale. A stale rule filters exactly like any other.
+2. The peer has its advertised Restart Time to come back, and never longer than `--stale-time`. If it does not, the stale rules are removed.
+3. When the peer is back, each rule it announces again is confirmed. When it signals the end of its initial update (End-of-RIB), the rules it did not announce again are removed.
+
+Which ways of ending a session keep the rules:
+
+| How the session ended | Rules kept |
+|---|---|
+| Connection lost, or the peer opens a new connection | yes |
+| Hold timer expired, or a NOTIFICATION either way | only if both sides set the N bit (RFC 8538); this daemon always sets it |
+| The peer sends a Hard Reset (Cease, subcode 9) | no |
+| This daemon is stopped (`shutdown`, SIGINT, SIGTERM) | no; it sends a Hard Reset |
+
+Two conditions are the peer's to meet. It must advertise Graceful Restart for the FlowSpec families, and when it reconnects its OPEN must set the forwarding-state bit for them; without that bit the RFC requires the stale rules to be removed at once, before the peer announces them again.
+
+In the other direction the daemon sends End-of-RIB after its own rules, sets the restart bit on its first session after starting, and answers and sends ROUTE-REFRESH (RFC 2918).
 
 ### Named Pipe Commands
 
@@ -62,6 +85,9 @@ echo "announce flowspec source 10.0.0.0/24 destination-port =80 then discard" > 
 
 # Withdraw a rule
 echo "withdraw flowspec source 10.0.0.0/24 destination-port =80" > /tmp/flowspec.pipe
+
+# Ask the peer to send its rules again (ROUTE-REFRESH)
+echo "refresh" > /tmp/flowspec.pipe
 
 # Graceful shutdown
 echo "shutdown" > /tmp/flowspec.pipe
