@@ -1,6 +1,6 @@
 # flowspecd
 
-A BGP FlowSpec daemon that receives FlowSpec rules via BGP and translates them into nftables firewall rules.
+A BGP FlowSpec daemon that receives FlowSpec rules via BGP and enforces them with nftables or with an XDP program.
 
 ## Docs
 
@@ -13,6 +13,7 @@ A BGP FlowSpec daemon that receives FlowSpec rules via BGP and translates them i
 - **BGP**: RFC 4271 session state machine for a single peer, with 4-octet AS numbers (RFC 6793) and iBGP or eBGP path attributes
 - **FlowSpec support**: IPv4 (RFC 8955) and IPv6 (RFC 8956) FlowSpec
 - **nftables backend**: Enforces the rules in an `inet flowspec` table, replaced atomically on every change and ordered by RFC precedence
+- **XDP backend**: Enforces the same rules in an eBPF program on the receive path of chosen interfaces, before the kernel network stack
 - **Named pipe control**: Inject FlowSpec commands locally via FIFO
 
 ## Usage
@@ -27,6 +28,9 @@ flowspecd --connect 10.0.0.2:179 --my-as 65001 --pipe /tmp/flowspec.pipe
 
 ### Options
 
+- `--backend`: `nftables` (default) or `xdp`
+- `--xdp-interface`: Interface to attach the XDP program to; repeat for several (required with `--backend xdp`)
+- `--xdp-mode`: `default` (native if the driver supports it), `skb` (generic, slower) or `driver`
 - `--my-as`: Local AS number, 2- or 4-octet (default: 65001)
 - `--peer-as`: Required AS number of the peer; any AS is accepted if not set
 - `--bgp-id`: BGP router ID as dotted decimal or hex (default: 10.0.0.1)
@@ -38,7 +42,7 @@ flowspecd --connect 10.0.0.2:179 --my-as 65001 --pipe /tmp/flowspec.pipe
 - `--pipe`: Path to command pipe (FIFO) for runtime FlowSpec injection
 - `--connect-retry`: Seconds between connection attempts in `--connect` mode (default: 120)
 - `--metrics-address`: Address the metrics server binds to (default: 0.0.0.0)
-- `--log-level`: `error`, `warn`, `info` or `debug` (default: info; `debug` includes message hex dumps)
+- `--log-level`: `off`, `error`, `warn`, `info`, `debug` or `trace` (default: info; `debug` includes message hex dumps). `RUST_LOG` overrides it.
 - `--restart-delay`: Seconds to wait before starting a new session after one ends (default: 5)
 
 ### Lifecycle
@@ -102,6 +106,24 @@ A rule is IPv6 if it has an IPv6 prefix or `flow-label`; otherwise it is IPv4:
 ```bash
 echo "announce flowspec destination 2001:db8::/32 next-header =icmpv6 then discard" > /tmp/flowspec.pipe
 ```
+
+## Backends
+
+Both backends enforce the same rules with the same first-match order. They differ in where and how:
+
+| | nftables | XDP |
+|---|---|---|
+| Where packets are judged | `forward` hook: only traffic routed through the box | ingress of each `--xdp-interface`: forwarded traffic and traffic to the box itself |
+| Capacity | no fixed limit | 512 rules; per field at most 4 separate ranges, 4 flag alternatives |
+| TCP flags | the low 8 flag bits | all 12 header flag bits |
+| Daemon killed (`kill -9`, crash) | rules stay until the next start | program detaches, filtering stops |
+| Needs | `nft`, root | Linux 5.17+, root or `CAP_BPF` + `CAP_NET_ADMIN` |
+
+```bash
+flowspecd --backend xdp --xdp-interface eth0 --listen 0.0.0.0:179
+```
+
+The XDP program is `bpf/flowspec.bpf.c`. It is compiled with clang when the daemon is built and embedded in the binary, so clang is a build requirement but nothing extra is needed at run time. Rate limits use a token bucket holding one second of traffic; under multi-CPU contention the enforced rate is approximate.
 
 ## nftables layout
 

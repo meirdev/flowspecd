@@ -61,6 +61,10 @@ impl Rib {
         self.routes.len()
     }
 
+    pub fn contains(&self, nlri: &FlowSpecNlri) -> bool {
+        self.routes.contains_key(nlri)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.routes.is_empty()
     }
