@@ -234,9 +234,19 @@ struct fs_bucket {
 // the bank's "wild" list. The two lists are merged by slot, so rules are
 // still tried in evaluation order and the first match decides.
 
+//
+// A list whose slots are consecutive (s, s+1, s+2, ...) is not stored at
+// all: its `start` is the first slot with FS_RUN set, and the program
+// counts through it. That is every single-rule list, the wild list of an
+// unindexed ruleset, and any group of rules announced for one prefix, and it
+// saves a map lookup per candidate.
+
 // Slots in one bank's candidate lists (FS_MAX_CANDIDATES in user space)
 #define FS_MAX_CANDIDATES (8 * FS_MAX_RULES)
 #define FS_NO_SLOT 0xffffffffu
+// In a list's `start`: the rest is the first slot of a consecutive run,
+// not a position in candidates
+#define FS_RUN 0x80000000u
 
 enum {
 	FS_INDEX_NONE = 0, // every rule is in the wild list
@@ -348,13 +358,16 @@ struct pkt {
 // following ones are
 struct cursor {
 	__u32 head; // FS_NO_SLOT when the list is exhausted
-	__u32 next; // index into candidates of the slot after head
+	__u32 next; // what follows head: a slot (run) or a candidates index
 	__u32 end;
+	__u32 run; // the list is a consecutive run of slots
 };
 
 struct scan {
 	struct pkt p;
 	__u32 rule_base; // first index of the bank in rules
+	__u32 single_run; // the candidates are one run of slots...
+	__u32 run_first;  // ...starting at this one
 	struct cursor indexed;
 	struct cursor wild;
 	// Result: copied out of the matching rule
@@ -454,42 +467,34 @@ static __always_inline int rule_matches(const struct fs_rule *r,
 static __always_inline void cursor_advance(struct cursor *c)
 {
 	c->head = FS_NO_SLOT;
-	if (c->next < c->end) {
+	if (c->next >= c->end)
+		return;
+	if (c->run) {
+		c->head = c->next;
+	} else {
 		__u32 key = c->next;
 		__u32 *slot = bpf_map_lookup_elem(&candidates, &key);
 		if (slot)
 			c->head = *slot;
-		c->next++;
 	}
+	c->next++;
 }
 
-// Point a cursor at candidates[start .. start + count)
-static __always_inline void cursor_open(struct cursor *c, __u32 start,
-					__u32 count)
+// Point a cursor at a list of `count` slots: a run starting at the slot in
+// `start`, or candidates[base + start ..]
+static __always_inline void cursor_open(struct cursor *c, __u32 base,
+					__u32 start, __u32 count)
 {
-	c->next = start;
-	c->end = start + count;
+	c->run = (start & FS_RUN) != 0;
+	c->next = c->run ? (start & ~FS_RUN) : base + start;
+	c->end = c->next + count;
 	cursor_advance(c);
 }
 
-// bpf_loop callback: test the next candidate rule. Both lists are in
-// ascending slot order, so taking the lower head each time visits the
-// candidates in evaluation order. Returning 1 stops the loop.
-static long scan_rule(__u32 index, void *data)
+// Test the rule in `slot`. Returns what a bpf_loop callback returns: 1 to
+// stop (a match, recorded in `s`), 0 to go on.
+static __always_inline long try_slot(struct scan *s, __u32 slot)
 {
-	struct scan *s = data;
-	__u32 slot;
-
-	if (s->indexed.head <= s->wild.head) {
-		slot = s->indexed.head;
-		cursor_advance(&s->indexed);
-	} else {
-		slot = s->wild.head;
-		cursor_advance(&s->wild);
-	}
-	if (slot == FS_NO_SLOT)
-		return 1;
-
 	__u32 key = s->rule_base + slot;
 	struct fs_rule *r = bpf_map_lookup_elem(&rules, &key);
 
@@ -506,6 +511,37 @@ static long scan_rule(__u32 index, void *data)
 	s->rate = r->rate;
 	s->burst = r->burst;
 	return 1;
+}
+
+// bpf_loop callback: test the next candidate rule.
+//
+// In the common simple case the candidates are one consecutive run of
+// slots and `index` leads straight to the rule. Otherwise there are two
+// lists, both in ascending slot order, and taking the lower head each time
+// visits the candidates in evaluation order.
+//
+// This is deliberately one callback with a branch rather than two
+// callbacks: the kernel inlines bpf_loop only where the callback is a
+// single known function, and two call sites get merged by the compiler
+// into one with a variable callback.
+static long scan_rule(__u32 index, void *data)
+{
+	struct scan *s = data;
+	__u32 slot;
+
+	if (s->single_run)
+		return try_slot(s, s->run_first + index);
+
+	if (s->indexed.head <= s->wild.head) {
+		slot = s->indexed.head;
+		cursor_advance(&s->indexed);
+	} else {
+		slot = s->wild.head;
+		cursor_advance(&s->wild);
+	}
+	if (slot == FS_NO_SLOT)
+		return 1;
+	return try_slot(s, slot);
 }
 
 // Fragment bits of an IP packet from its offset and more-fragments flag
@@ -709,10 +745,11 @@ int flowspec(struct xdp_md *ctx)
 		return XDP_PASS;
 
 	__u32 cand_base = bank * FS_MAX_CANDIDATES;
+	__u32 wild_start = lay->wild_start;
 	__u32 wild_count = lay->wild_count;
+	__u32 indexed_start = 0;
 	__u32 indexed_count = 0;
 	s.rule_base = bank * FS_MAX_RULES;
-	s.indexed.head = FS_NO_SLOT;
 
 	if (lay->index_kind != FS_INDEX_NONE) {
 		struct fs_lpm_key key = {};
@@ -726,20 +763,30 @@ int flowspec(struct xdp_md *ctx)
 
 		struct fs_span *span = bpf_map_lookup_elem(&prefixes, &key);
 		if (span) {
+			indexed_start = span->start;
 			indexed_count = span->count;
-			cursor_open(&s.indexed, cand_base + span->start,
-				    indexed_count);
 		}
 	}
-	if (!indexed_count && !wild_count)
-		return XDP_PASS;
-	cursor_open(&s.wild, cand_base + lay->wild_start, wild_count);
-
-	// Each iteration consumes one candidate; a rule is in one list only
 	if (indexed_count > FS_MAX_RULES)
 		indexed_count = FS_MAX_RULES;
 	if (wild_count > FS_MAX_RULES)
 		wild_count = FS_MAX_RULES;
+	if (!indexed_count && !wild_count)
+		return XDP_PASS;
+
+	// With only one list in play, and that list a run, the loop counts
+	// through it; otherwise it merges the two lists
+	__u32 only_start = !indexed_count ? wild_start :
+			   !wild_count ? indexed_start : 0;
+	if (only_start & FS_RUN) {
+		s.single_run = 1;
+		s.run_first = only_start & ~FS_RUN;
+	} else {
+		cursor_open(&s.indexed, cand_base, indexed_start,
+			    indexed_count);
+		cursor_open(&s.wild, cand_base, wild_start, wild_count);
+	}
+	// Each iteration consumes one candidate; a rule is in one list only
 	bpf_loop(indexed_count + wild_count, scan_rule, &s, 0);
 	if (!s.hit)
 		return XDP_PASS;
