@@ -285,6 +285,9 @@ fn parse_prefix(s: &str) -> Result<Prefix, ParseError> {
     let length: u8 = parts[1]
         .parse()
         .map_err(|_| ParseError::InvalidPrefix(s.to_string()))?;
+    if length > super::IPV4_MAX_PREFIX_LEN {
+        return Err(ParseError::InvalidPrefix(s.to_string()));
+    }
 
     let octets: Vec<&str> = parts[0].split('.').collect();
     if octets.len() != 4 {
@@ -786,6 +789,12 @@ mod tests {
     fn test_invalid_command() {
         assert!(parse_command("invalid flowspec source 10.0.0.0/24").is_err());
         assert!(parse_command("announce notflowspec source 10.0.0.0/24").is_err());
+    }
+
+    #[test]
+    fn test_invalid_prefix_length() {
+        assert!(parse_command("announce flowspec destination 10.0.0.0/33 then discard").is_err());
+        assert!(parse_command("announce flowspec destination 10.0.0.0/32 then discard").is_ok());
     }
 
     #[test]

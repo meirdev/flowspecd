@@ -1000,16 +1000,40 @@ impl Fsm {
                             }
                             return Ok(FsmEvent::NotifMsg(n));
                         }
-                        Err(SessionError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                            return Ok(FsmEvent::TcpConnectionFails);
-                        }
-                        Err(SessionError::Parse(_)) => {
+                        Err(SessionError::NotSynchronized) => {
+                            eprintln!("FSM: Bad marker in message header");
                             return Ok(FsmEvent::BgpHeaderErr {
                                 subcode: 1, // Connection Not Synchronized
                                 data: vec![],
                             });
                         }
-                        Err(_) => {
+                        Err(SessionError::BadLength(length)) => {
+                            eprintln!("FSM: Bad message length {}", length);
+                            return Ok(FsmEvent::BgpHeaderErr {
+                                subcode: 2, // Bad Message Length
+                                data: length.to_be_bytes().to_vec(),
+                            });
+                        }
+                        Err(SessionError::BadType(type_code)) => {
+                            eprintln!("FSM: Bad message type {}", type_code);
+                            return Ok(FsmEvent::BgpHeaderErr {
+                                subcode: 3, // Bad Message Type
+                                data: vec![type_code],
+                            });
+                        }
+                        Err(SessionError::BadOpen { subcode, data, reason }) => {
+                            eprintln!("FSM: Malformed OPEN: {}", reason);
+                            return Ok(FsmEvent::BgpOpenMsgErr { subcode, data });
+                        }
+                        Err(SessionError::BadUpdate(reason)) => {
+                            eprintln!("FSM: Malformed UPDATE: {}", reason);
+                            return Ok(FsmEvent::UpdateMsgErr {
+                                subcode: 1, // Malformed Attribute List
+                                data: vec![],
+                            });
+                        }
+                        Err(e) => {
+                            eprintln!("FSM: Session read failed: {}", e);
                             return Ok(FsmEvent::TcpConnectionFails);
                         }
                     }
