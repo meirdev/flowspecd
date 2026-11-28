@@ -10,6 +10,13 @@ use num_derive::{FromPrimitive, ToPrimitive};
 use num_traits::ToPrimitive;
 
 const BGP_VERSION: u8 = 4;
+/// Placeholder in 2-octet AS fields for an AS number above 65535 (RFC 6793)
+pub const AS_TRANS: u16 = 23456;
+
+/// Optional parameter type carrying capabilities (RFC 5492)
+const OPT_PARAM_CAPABILITIES: u8 = 2;
+const CAP_MULTIPROTOCOL: u8 = 1;
+const CAP_FOUR_OCTET_AS: u8 = 65;
 const BGP_MARKER: [u8; 16] = [0xFF; 16];
 pub const BGP_HEADER_LEN: usize = 19;
 /// Maximum BGP message length (RFC 4271 Section 4.1)
@@ -78,14 +85,23 @@ pub struct Open {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, DekuRead, DekuWrite)]
 #[deku(id_type = "u8")]
-#[repr(u8)]
 pub enum ErrorCode {
-    MessageHeader = 1,
-    OpenMessage = 2,
-    UpdateMessage = 3,
-    HoldTimerExpired = 4,
-    FiniteStateMachine = 5,
-    Cease = 6,
+    #[deku(id = "1")]
+    MessageHeader,
+    #[deku(id = "2")]
+    OpenMessage,
+    #[deku(id = "3")]
+    UpdateMessage,
+    #[deku(id = "4")]
+    HoldTimerExpired,
+    #[deku(id = "5")]
+    FiniteStateMachine,
+    #[deku(id = "6")]
+    Cease,
+    /// A code defined after RFC 4271 (e.g. 7, ROUTE-REFRESH Message Error).
+    /// A peer's NOTIFICATION is still a NOTIFICATION whatever its code.
+    #[deku(id_pat = "_")]
+    Unknown(u8),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, DekuRead, DekuWrite)]
@@ -168,6 +184,7 @@ impl std::fmt::Display for Notification {
                 8 => "Out of Resources",
                 _ => "Unknown",
             },
+            ErrorCode::Unknown(_) => "Unknown",
         };
         write!(
             f,
@@ -215,10 +232,6 @@ pub enum Capability {
 impl Capability {
     pub fn multi_protocol(afi: Afi, safi: Safi) -> Self {
         Self::MultiProtocol { afi, safi }
-    }
-
-    pub fn ipv4_unicast() -> Self {
-        Self::multi_protocol(Afi::Ipv4, Safi::Unicast)
     }
 
     pub fn ipv4_flowspec() -> Self {
@@ -279,6 +292,21 @@ impl Header {
     }
 }
 
+/// What a peer announced in the capabilities of its OPEN
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerCapabilities {
+    /// Multiprotocol (AFI, SAFI) pairs
+    pub families: Vec<(u16, u8)>,
+    /// AS number from the 4-octet AS capability, if advertised
+    pub four_octet_as: Option<u32>,
+}
+
+impl PeerCapabilities {
+    pub fn supports(&self, afi: Afi, safi: Safi) -> bool {
+        self.families.contains(&(afi as u16, safi as u8))
+    }
+}
+
 /// OPEN message validation error (RFC 4271 Section 6.2)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenValidationError {
@@ -313,21 +341,70 @@ impl Open {
         }
     }
 
-    /// Create OPEN with MP-BGP capabilities for FlowSpec
-    pub fn with_flowspec(my_as: u16, hold_time: u16, bgp_id: u32) -> Self {
+    /// Create OPEN advertising IPv4/IPv6 FlowSpec and 4-octet AS support.
+    ///
+    /// Only the FlowSpec families are advertised: this speaker has no use
+    /// for unicast routes and should not be sent them.
+    pub fn with_flowspec(my_as: u32, hold_time: u16, bgp_id: u32) -> Self {
         let mut opt_params = vec![];
-        opt_params.extend(Capability::ipv4_unicast().to_opt_param());
         opt_params.extend(Capability::ipv4_flowspec().to_opt_param());
         opt_params.extend(Capability::ipv6_flowspec().to_opt_param());
+        opt_params.extend(Capability::FourOctetAs { asn: my_as }.to_opt_param());
 
         Self {
             version: BGP_VERSION,
-            my_as,
+            // The real AS number travels in the capability
+            my_as: u16::try_from(my_as).unwrap_or(AS_TRANS),
             hold_time,
             bgp_id,
             opt_params_len: opt_params.len() as u8,
             opt_params,
         }
+    }
+
+    /// Capabilities the sender advertised. Parsing is lenient: a truncated
+    /// parameter ends the scan and what was read so far is kept.
+    pub fn capabilities(&self) -> PeerCapabilities {
+        let mut caps = PeerCapabilities::default();
+
+        let mut params = self.opt_params.as_slice();
+        while let [param_type, param_len, rest @ ..] = params {
+            let Some(value) = rest.get(..*param_len as usize) else {
+                break;
+            };
+            params = &rest[*param_len as usize..];
+            if *param_type != OPT_PARAM_CAPABILITIES {
+                continue;
+            }
+
+            let mut list = value;
+            while let [code, len, rest @ ..] = list {
+                let Some(cap) = rest.get(..*len as usize) else {
+                    break;
+                };
+                list = &rest[*len as usize..];
+                match (*code, cap) {
+                    (CAP_MULTIPROTOCOL, [afi_hi, afi_lo, _reserved, safi]) => {
+                        caps.families
+                            .push((u16::from_be_bytes([*afi_hi, *afi_lo]), *safi));
+                    }
+                    (CAP_FOUR_OCTET_AS, [a, b, c, d]) => {
+                        caps.four_octet_as = Some(u32::from_be_bytes([*a, *b, *c, *d]));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        caps
+    }
+
+    /// The sender's AS number: from the 4-octet AS capability when present,
+    /// since the fixed field can only hold AS_TRANS for large numbers
+    pub fn asn(&self) -> u32 {
+        self.capabilities()
+            .four_octet_as
+            .unwrap_or(self.my_as as u32)
     }
 
     /// Validate OPEN message per RFC 4271 Section 6.2
@@ -469,6 +546,61 @@ mod tests {
         let (_, prefix) = Prefix::from_bytes((&data, 0)).unwrap();
         assert_eq!(prefix.length, 24);
         assert_eq!(prefix.prefix, vec![0xC0, 0xA8, 0x01]);
+    }
+
+    #[test]
+    fn test_notification_unknown_code_roundtrip() {
+        // Code 7 (ROUTE-REFRESH Message Error) is not in RFC 4271
+        let (_, n) = Notification::from_bytes((&[7, 1, 0xAA], 0)).unwrap();
+        assert_eq!(n.error_code, ErrorCode::Unknown(7));
+        assert_eq!(n.to_bytes().unwrap(), vec![7, 1, 0xAA]);
+        assert!(n.to_string().contains("Unknown"));
+
+        let cease = Notification::new(ErrorCode::Cease, 2);
+        assert_eq!(cease.to_bytes().unwrap(), vec![6, 2]);
+    }
+
+    #[test]
+    fn test_open_capabilities_roundtrip() {
+        let open = Open::with_flowspec(65001, 180, 0x0A000001);
+        let caps = open.capabilities();
+        assert!(caps.supports(Afi::Ipv4, Safi::FlowSpec));
+        assert!(caps.supports(Afi::Ipv6, Safi::FlowSpec));
+        assert!(!caps.supports(Afi::Ipv4, Safi::Unicast));
+        assert_eq!(caps.four_octet_as, Some(65001));
+        assert_eq!(open.asn(), 65001);
+    }
+
+    #[test]
+    fn test_open_four_octet_as() {
+        let open = Open::with_flowspec(4_200_000_001, 180, 0x0A000001);
+        assert_eq!(open.my_as, AS_TRANS);
+        assert_eq!(open.asn(), 4_200_000_001);
+        // The wire form survives a round trip
+        let (_, parsed) = Open::from_bytes((&open.to_bytes().unwrap(), 0)).unwrap();
+        assert_eq!(parsed.asn(), 4_200_000_001);
+    }
+
+    #[test]
+    fn test_open_capabilities_lenient() {
+        // No capabilities at all: 2-octet AS from the fixed field
+        let plain = Open::new(65002, 90, 0x0A000002);
+        assert_eq!(plain.capabilities(), PeerCapabilities::default());
+        assert_eq!(plain.asn(), 65002);
+
+        // Several capabilities in one parameter, an unknown one, then a
+        // truncated one: what parses is kept
+        let mut open = Open::new(65002, 90, 0x0A000002);
+        open.opt_params = vec![
+            2, 14, // capabilities parameter, 14 bytes
+            1, 4, 0, 1, 0, 133, // MP IPv4 FlowSpec
+            2, 0, // route refresh
+            65, 4, 0, 1, 0, 0, // 4-octet AS 65536
+            2, 9, 1, 4, 0, 2, // parameter claims 9 bytes, has 4
+        ];
+        let caps = open.capabilities();
+        assert_eq!(caps.families, vec![(1, 133)]);
+        assert_eq!(caps.four_octet_as, Some(65536));
     }
 
     #[test]

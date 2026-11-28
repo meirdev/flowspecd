@@ -10,7 +10,7 @@ A BGP FlowSpec daemon that receives FlowSpec rules via BGP and translates them i
 
 ## Features
 
-- **BGP FSM**: Full RFC 4271 compliant finite state machine
+- **BGP**: RFC 4271 session state machine for a single peer, with 4-octet AS numbers (RFC 6793) and iBGP or eBGP path attributes
 - **FlowSpec support**: IPv4 (RFC 8955) and IPv6 (RFC 8956) FlowSpec
 - **nftables backend**: Enforces the rules in an `inet flowspec` table, replaced atomically on every change and ordered by RFC precedence
 - **Named pipe control**: Inject FlowSpec commands locally via FIFO
@@ -27,7 +27,8 @@ flowspecd --connect 10.0.0.2:179 --my-as 65001 --pipe /tmp/flowspec.pipe
 
 ### Options
 
-- `--my-as`: Local AS number (default: 65001)
+- `--my-as`: Local AS number, 2- or 4-octet (default: 65001)
+- `--peer-as`: Required AS number of the peer; any AS is accepted if not set
 - `--bgp-id`: BGP router ID as dotted decimal or hex (default: 10.0.0.1)
 - `--hold-time`: Hold time in seconds (default: 180)
 - `--listen`: Listen address ip:port (default: 127.0.0.1:1179)
@@ -35,6 +36,9 @@ flowspecd --connect 10.0.0.2:179 --my-as 65001 --pipe /tmp/flowspec.pipe
 - `--dry-run`: Print nft commands without executing
 - `--metrics-port`: Prometheus metrics port (disabled if not set)
 - `--pipe`: Path to command pipe (FIFO) for runtime FlowSpec injection
+- `--connect-retry`: Seconds between connection attempts in `--connect` mode (default: 120)
+- `--metrics-address`: Address the metrics server binds to (default: 0.0.0.0)
+- `--log-level`: `error`, `warn`, `info` or `debug` (default: info; `debug` includes message hex dumps)
 - `--restart-delay`: Seconds to wait before starting a new session after one ends (default: 5)
 
 ### Lifecycle
@@ -59,13 +63,44 @@ echo "withdraw flowspec source 10.0.0.0/24 destination-port =80" > /tmp/flowspec
 echo "shutdown" > /tmp/flowspec.pipe
 ```
 
-IPv6 rules are selected by using an IPv6 prefix or `flow-label`:
+### Command syntax
+
+`announce flowspec <match fields> then <action>` and `withdraw flowspec <match fields>`. The log prints rules in this same syntax.
+
+| Field | Value |
+|---|---|
+| `source`, `destination` | IPv4 or IPv6 prefix. IPv6 also accepts `address/length/offset` (RFC 8956 Section 3.1) |
+| `protocol` (IPv6: `next-header`) | number or `tcp`, `udp`, `icmp`, `icmpv6`, `gre`, `esp`, `ah`, `sctp` |
+| `port`, `destination-port`, `source-port` | 0-65535; `port` matches source or destination |
+| `icmp-type`, `icmp-code`, `dscp`, `packet-length` | number |
+| `flow-label` | IPv6 only |
+| `tcp-flags` | `fin`, `syn`, `rst`, `psh`, `ack`, `urg`, `ece`, `cwr` |
+| `fragment` | `dont-fragment`, `is-fragment`, `first-fragment`, `last-fragment`, `not-a-fragment` |
+
+Numeric values take an operator (`=`, `!=`, `<`, `<=`, `>`, `>=`; none means `=`). Join terms with `&` for AND, and put alternatives in brackets for OR:
+
+```bash
+destination-port >=1024&<=2000
+destination-port [ =80 =443 >=8000&<=8080 ]
+protocol !=tcp
+```
+
+Flag values are names joined by `+`. Plain means any of them is set, `=` all of them, `!` none of them, `!=` at least one clear:
+
+```bash
+tcp-flags syn                # SYN set
+tcp-flags =syn+ack           # SYN and ACK set
+tcp-flags =syn&!ack          # SYN set and ACK clear
+tcp-flags [ syn rst ]        # SYN or RST set
+fragment [ first-fragment is-fragment ]   # any fragment
+```
+
+Actions: `discard`, `accept`, `rate-limit <bytes/s>`, `mark <dscp>`, `redirect <asn>:<value>`. Without `then`, a rule is announced as `discard`.
+
+A rule is IPv6 if it has an IPv6 prefix or `flow-label`; otherwise it is IPv4:
 
 ```bash
 echo "announce flowspec destination 2001:db8::/32 next-header =icmpv6 then discard" > /tmp/flowspec.pipe
-
-# Match only address bits 64..104 (address/length/offset, RFC 8956 Section 3.1)
-echo "announce flowspec source ::1234:5678:9a00:0/104/64 then discard" > /tmp/flowspec.pipe
 ```
 
 ## nftables layout
@@ -75,7 +110,7 @@ The daemon owns the table `inet flowspec` and recreates it on startup. Do not pu
 - `filter` (forward hook, priority -10) holds one or more nft rules per FlowSpec rule, most specific first; the first match decides.
 - Each FlowSpec rule has an id `fs_<16 hex>` derived from its NLRI. It appears as the rule comment and as the `rule` label in the metrics.
 - Named counters `<id>_m` (matched) and `<id>_d` (dropped) keep counting across ruleset changes for as long as the rule exists.
-- A rate-limited rule has its own chain named after its id.
+- A rate-limited rule has its own chain named after its id, and a named limiter `<id>_l` whose state also carries over.
 
 ```bash
 nft list table inet flowspec

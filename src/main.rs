@@ -1,3 +1,6 @@
+#[macro_use]
+mod log;
+
 mod backend;
 mod bgp;
 mod metrics;
@@ -11,7 +14,7 @@ use bgp::command::{parse_pipe_command, PipeCommand};
 use bgp::fsm::{Fsm, FsmAction, FsmConfig, FsmEvent, FsmState};
 use bgp::session::extract_flowspec;
 use bgp::session::extract_flowspec_withdrawals;
-use bgp::Update;
+use bgp::{Afi, Safi, Update};
 use clap::Parser;
 use rib::Rib;
 use rule::Rule;
@@ -24,12 +27,16 @@ use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::sync::mpsc;
 
 #[derive(Parser, Debug)]
-#[command(name = "rust-router")]
-#[command(about = "BGP FlowSpec router with nftables backend")]
+#[command(name = "flowspecd")]
+#[command(about = "BGP FlowSpec daemon with nftables backend")]
 struct Args {
-    /// Local AS number
+    /// Local AS number (2- or 4-octet)
     #[arg(long, default_value_t = 65001)]
-    my_as: u16,
+    my_as: u32,
+
+    /// Required AS number of the peer; any AS is accepted if not set
+    #[arg(long)]
+    peer_as: Option<u32>,
 
     /// BGP router ID (IPv4 address as dotted decimal or hex)
     #[arg(long, default_value = "10.0.0.1", value_parser = parse_bgp_id)]
@@ -58,6 +65,18 @@ struct Args {
     /// Path to command pipe (FIFO) for runtime FlowSpec injection
     #[arg(long)]
     pipe: Option<String>,
+
+    /// Log verbosity: error, warn, info or debug
+    #[arg(long, default_value = "info")]
+    log_level: log::Level,
+
+    /// Address the metrics server binds to
+    #[arg(long, default_value = "0.0.0.0")]
+    metrics_address: String,
+
+    /// Seconds between connection attempts in --connect mode
+    #[arg(long, default_value_t = 120)]
+    connect_retry: u64,
 
     /// Seconds to wait before starting a new session after one ends
     #[arg(long, default_value_t = 5)]
@@ -111,7 +130,7 @@ async fn command_reader_loop(path: String, tx: mpsc::Sender<PipeCommand>) {
     let receiver = match pipe::OpenOptions::new().read_write(true).open_receiver(&path) {
         Ok(receiver) => receiver,
         Err(e) => {
-            eprintln!("Pipe: Failed to open {}: {}", path, e);
+            error!("Pipe: Failed to open {}: {}", path, e);
             return;
         }
     };
@@ -123,11 +142,11 @@ async fn command_reader_loop(path: String, tx: mpsc::Sender<PipeCommand>) {
             Ok(None) => return,
             // A line that is not UTF-8 is skipped, not fatal
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                eprintln!("Pipe: Ignoring line: {}", e);
+                warn!("Pipe: Ignoring line: {}", e);
                 continue;
             }
             Err(e) => {
-                eprintln!("Pipe: Read error: {}", e);
+                warn!("Pipe: Read error: {}", e);
                 return;
             }
         };
@@ -139,12 +158,12 @@ async fn command_reader_loop(path: String, tx: mpsc::Sender<PipeCommand>) {
 
         match parse_pipe_command(trimmed) {
             Ok(cmd) => {
-                eprintln!("Pipe: Received command: {:?}", cmd);
+                debug!("Pipe: Received command: {:?}", cmd);
                 if tx.send(cmd).await.is_err() {
                     return;
                 }
             }
-            Err(e) => eprintln!("Pipe: Parse error: {}", e),
+            Err(e) => warn!("Pipe: Parse error: {}", e),
         }
     }
 }
@@ -165,7 +184,7 @@ fn flush_rules<B: Backend>(rib: &mut Rib, backend: &mut B) -> bool {
     match backend.commit(&[]) {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("Failed to remove installed rules: {}", e);
+            error!("Failed to remove installed rules: {}", e);
             false
         }
     }
@@ -174,6 +193,7 @@ fn flush_rules<B: Backend>(rib: &mut Rib, backend: &mut B) -> bool {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
+    log::set_level(args.log_level);
 
     // Start from an empty ruleset. This also clears rules left behind by a
     // previous run, and fails early if nftables cannot be programmed.
@@ -184,24 +204,26 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // Start metrics server if port is configured
     if let Some(port) = args.metrics_port {
-        metrics::start_server(port);
+        metrics::start_server(&args.metrics_address, port);
     }
 
     // Create FSM configuration
-    let config = if let Some(ref peer_addr) = args.connect {
-        println!("Mode: Active (connecting to {})", peer_addr);
+    let mut config = if let Some(ref peer_addr) = args.connect {
+        info!("Mode: Active (connecting to {})", peer_addr);
         FsmConfig::new(args.my_as, args.bgp_id, args.hold_time).with_peer(peer_addr.clone())
     } else {
-        println!("Mode: Passive (listening on {})", args.listen);
+        info!("Mode: Passive (listening on {})", args.listen);
         FsmConfig::new(args.my_as, args.bgp_id, args.hold_time).with_listen(args.listen.clone())
     };
+    config.peer_as = args.peer_as;
+    config.connect_retry_time = Duration::from_secs(args.connect_retry);
 
     let mut fsm = Fsm::new(config);
 
     // Set up command pipe if configured
     if let Some(ref pipe_path) = args.pipe {
         create_fifo(pipe_path)?;
-        println!("Command pipe: {}", pipe_path);
+        info!("Command pipe: {}", pipe_path);
 
         let (cmd_tx, cmd_rx) = mpsc::channel(100);
         tokio::spawn(command_reader_loop(pipe_path.clone(), cmd_tx));
@@ -213,7 +235,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // Whatever ended the daemon, do not leave filtering behind that nothing
     // is maintaining any more
-    println!("Removing installed rules");
+    info!("Removing installed rules");
     flush_rules(&mut rib, &mut backend);
     if let Some(ref pipe_path) = args.pipe {
         let _ = std::fs::remove_file(pipe_path);
@@ -262,18 +284,18 @@ async fn run<B: Backend>(
             if first_start {
                 return Err(format!("cannot start BGP session: {}", e).into());
             }
-            eprintln!("Failed to start session: {}", e);
+            error!("Failed to start session: {}", e);
         }
         first_start = false;
 
         if fsm.state() != FsmState::Idle {
-            println!("Waiting for BGP session ({})...", fsm.state());
+            info!("Waiting for BGP session ({})...", fsm.state());
         }
 
         while fsm.state() != FsmState::Idle {
             let result = tokio::select! {
                 _ = shutdown_signal(&mut sigint, &mut sigterm) => {
-                    println!("Signal received, shutting down");
+                    info!("Signal received, shutting down");
                     // Tell the peer before going away (NOTIFICATION Cease)
                     let _ = drive(fsm, FsmEvent::ManualStop).await;
                     return Ok(());
@@ -285,20 +307,27 @@ async fn run<B: Backend>(
                 Ok(FsmAction::ProcessUpdate(update)) => handle_update(&update, rib, backend),
                 Ok(FsmAction::SessionEstablished) => {
                     if let Some(peer) = fsm.peer_open() {
-                        println!("Session established!");
-                        println!("  Peer AS: {}", peer.my_as);
-                        println!("  Peer BGP ID: {:08X}", peer.bgp_id);
+                        let kind = if peer.asn() == args.my_as { "iBGP" } else { "eBGP" };
+                        info!("Session established!");
+                        info!("  Peer AS: {} ({})", peer.asn(), kind);
+                        info!("  Peer BGP ID: {:08X}", peer.bgp_id);
+                        let caps = peer.capabilities();
+                        for (afi, name) in [(Afi::Ipv4, "IPv4"), (Afi::Ipv6, "IPv6")] {
+                            if !caps.supports(afi, Safi::FlowSpec) {
+                                warn!("  Peer did not negotiate {} FlowSpec", name);
+                            }
+                        }
                     }
                     if let Some(hold_time) = fsm.negotiated_hold_time() {
-                        println!("  Negotiated hold time: {} seconds", hold_time.as_secs());
+                        info!("  Negotiated hold time: {} seconds", hold_time.as_secs());
                     }
                     if let Err(e) = fsm.advertise_local_routes().await {
-                        eprintln!("Failed to announce local routes: {}", e);
+                        error!("Failed to announce local routes: {}", e);
                         let _ = drive(fsm, FsmEvent::TcpConnectionFails).await;
                     }
                 }
                 Ok(FsmAction::PeerNotification(notification)) => {
-                    println!("Peer sent NOTIFICATION: {}", notification);
+                    info!("Peer sent NOTIFICATION: {}", notification);
                 }
                 Ok(_) => {
                     // Other actions handled internally
@@ -306,14 +335,14 @@ async fn run<B: Backend>(
                 Err(e) => {
                     // Typically a failed write: the connection is gone but
                     // the FSM has not seen that yet
-                    eprintln!("FSM error: {}", e);
+                    error!("FSM error: {}", e);
                     let _ = drive(fsm, FsmEvent::TcpConnectionFails).await;
                 }
             }
         }
 
         if !rib.is_empty() {
-            println!("Session ended, removing {} rules", rib.len());
+            info!("Session ended, removing {} rules", rib.len());
             flush_pending = true;
         }
         if flush_pending {
@@ -321,14 +350,14 @@ async fn run<B: Backend>(
         }
 
         if fsm.shutdown_requested() {
-            println!("Shutdown requested");
+            info!("Shutdown requested");
             return Ok(());
         }
 
-        println!("Session ended, restarting in {} seconds", args.restart_delay);
+        info!("Session ended, restarting in {} seconds", args.restart_delay);
         tokio::select! {
             _ = shutdown_signal(&mut sigint, &mut sigterm) => {
-                println!("Signal received, shutting down");
+                info!("Signal received, shutting down");
                 return Ok(());
             }
             _ = tokio::time::sleep(restart_delay) => {}
@@ -338,7 +367,7 @@ async fn run<B: Backend>(
 
 /// Handle received UPDATE message
 fn handle_update<B: Backend>(update: &Update, rib: &mut Rib, backend: &mut B) {
-    println!("Received UPDATE");
+    info!("Received UPDATE");
     let parsed = update.parse_attributes().and_then(|attrs| {
         let announced = extract_flowspec(&attrs)?;
         let withdrawn = extract_flowspec_withdrawals(&attrs)?;
@@ -350,21 +379,26 @@ fn handle_update<B: Backend>(update: &Update, rib: &mut Rib, backend: &mut B) {
     let (attrs, announced, withdrawn) = match parsed {
         Ok(parsed) => parsed,
         Err(e) => {
-            eprintln!("  Ignoring UPDATE, parse error: {}", e);
+            warn!("  Ignoring UPDATE, parse error: {}", e);
             return;
         }
     };
 
+    for reason in announced.malformed.iter().chain(&withdrawn.malformed) {
+        warn!("  Skipping malformed FlowSpec NLRI: {}", reason);
+    }
+    let (announced, withdrawn) = (announced.nlris, withdrawn.nlris);
+
     let mut changed = false;
 
     for nlri in &withdrawn {
-        println!("  FlowSpec WITHDRAW: {:?}", nlri.components);
+        info!("  FlowSpec WITHDRAW: {}", nlri);
         match rib.withdraw(nlri) {
             Some(rule) => {
-                println!("  Removing rule {}", rule.id);
+                info!("  Removing rule {}", rule.id);
                 changed = true;
             }
-            None => println!("  No rule installed for this NLRI"),
+            None => info!("  No rule installed for this NLRI"),
         }
     }
 
@@ -381,23 +415,23 @@ fn handle_update<B: Backend>(update: &Update, rib: &mut Rib, backend: &mut B) {
         .collect();
 
     for nlri in &announced {
-        println!("  FlowSpec ADD: {:?}", nlri.components);
+        info!("  FlowSpec ADD: {}", nlri);
 
         // A rule enters the table only if it compiles and the backend can
         // enforce it exactly; otherwise the route is treated as absent
         let rule = match Rule::compile(nlri, &communities) {
             Ok(rule) => match backend.check(&rule) {
                 Ok(()) => {
-                    println!("  Rule {}: {:?}", rule.id, rule.action);
+                    info!("  Rule {}: {:?}", rule.id, rule.action);
                     Some(rule)
                 }
                 Err(e) => {
-                    eprintln!("  Not installing {}: {}", rule.id, e);
+                    warn!("  Not installing {}: {}", rule.id, e);
                     None
                 }
             },
             Err(e) => {
-                eprintln!("  Not installing: {}", e);
+                warn!("  Not installing: {}", e);
                 None
             }
         };
@@ -408,13 +442,13 @@ fn handle_update<B: Backend>(update: &Update, rib: &mut Rib, backend: &mut B) {
     }
 
     if !changed {
-        println!("  No change");
+        info!("  No change");
         return;
     }
 
     match backend.commit(&rib.ordered()) {
-        Ok(()) => println!("  Committed {} rules", rib.len()),
+        Ok(()) => info!("  Committed {} rules", rib.len()),
         // The rule table stays as the desired state; the next commit retries
-        Err(e) => eprintln!("  Commit failed, installed rules are unchanged: {}", e),
+        Err(e) => error!("  Commit failed, installed rules are unchanged: {}", e),
     }
 }

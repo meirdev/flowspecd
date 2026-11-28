@@ -119,7 +119,10 @@ impl PrefixV6 {
     ) -> Result<Self, DekuError> {
         let length = u8::from_reader_with_ctx(reader, ())?;
         let offset = u8::from_reader_with_ctx(reader, ())?;
-        if length > IPV6_MAX_PREFIX_LEN || offset > length {
+        // "length MUST be in the range offset < length < 129", except that
+        // length = offset = 0 matches every address (RFC 8956 Section 3.1)
+        let match_all = length == 0 && offset == 0;
+        if length > IPV6_MAX_PREFIX_LEN || (offset >= length && !match_all) {
             return Err(DekuError::Parse(
                 format!("IPv6 prefix: invalid length {} / offset {}", length, offset).into(),
             ));
@@ -246,6 +249,21 @@ fn parse_component<R: std::io::Read + std::io::Seek>(
     })
 }
 
+/// Result of reading the NLRIs of one MP_REACH/MP_UNREACH attribute
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct NlriList {
+    pub nlris: Vec<FlowSpecNlri>,
+    /// Why each skipped NLRI was not understood
+    pub malformed: Vec<String>,
+}
+
+impl NlriList {
+    pub fn extend(&mut self, other: NlriList) {
+        self.nlris.extend(other.nlris);
+        self.malformed.extend(other.malformed);
+    }
+}
+
 /// FlowSpec NLRI for one address family (IPv4: RFC 8955, IPv6: RFC 8956)
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FlowSpecNlri {
@@ -254,11 +272,9 @@ pub struct FlowSpecNlri {
 }
 
 impl FlowSpecNlri {
-    /// Parse one length-prefixed FlowSpec NLRI from the front of `data`.
-    ///
-    /// Returns the NLRI and the number of bytes it occupied, so callers can
-    /// walk a list of NLRIs without recomputing the length encoding.
-    pub fn parse(data: &[u8], afi: Afi) -> Result<(Self, usize), DekuError> {
+    /// Read the length prefix of the NLRI at the front of `data`; returns
+    /// its component bytes and the total bytes it occupies.
+    fn envelope(data: &[u8]) -> Result<(&[u8], usize), DekuError> {
         let first = *data
             .first()
             .ok_or_else(|| DekuError::Parse("FlowSpec NLRI: missing length".into()))?;
@@ -285,18 +301,35 @@ impl FlowSpecNlri {
             )
         })?;
 
+        Ok((body, end))
+    }
+
+    /// Parse one length-prefixed FlowSpec NLRI from the front of `data`.
+    ///
+    /// Returns the NLRI and the number of bytes it occupied.
+    pub fn parse(data: &[u8], afi: Afi) -> Result<(Self, usize), DekuError> {
+        let (body, end) = Self::envelope(data)?;
         Ok((Self::parse_components(body, afi)?, end))
     }
 
     /// Parse a sequence of length-prefixed FlowSpec NLRIs filling `data`.
-    pub fn parse_list(mut data: &[u8], afi: Afi) -> Result<Vec<Self>, DekuError> {
-        let mut nlris = Vec::new();
+    ///
+    /// Only a broken length prefix is an error, since nothing after it can
+    /// be located. An NLRI whose length is sound but whose content is not
+    /// (an unknown component type, components out of order, ...) is set
+    /// aside in `malformed` and the NLRIs after it are still read: one rule
+    /// this speaker does not understand should not cost the session.
+    pub fn parse_list(mut data: &[u8], afi: Afi) -> Result<NlriList, DekuError> {
+        let mut list = NlriList::default();
         while !data.is_empty() {
-            let (nlri, used) = Self::parse(data, afi)?;
-            nlris.push(nlri);
-            data = &data[used..];
+            let (body, end) = Self::envelope(data)?;
+            match Self::parse_components(body, afi) {
+                Ok(nlri) => list.nlris.push(nlri),
+                Err(e) => list.malformed.push(e.to_string()),
+            }
+            data = &data[end..];
         }
-        Ok(nlris)
+        Ok(list)
     }
 
     fn parse_components(data: &[u8], afi: Afi) -> Result<Self, DekuError> {
@@ -505,6 +538,10 @@ mod tests {
         // Length over 128, offset past length, pattern bytes missing
         assert!(parse6(&[0x03, 0x01, 0x81, 0x00]).is_err());
         assert!(parse6(&[0x03, 0x01, 0x20, 0x21]).is_err());
+        // Offset equal to length leaves no bits to match
+        assert!(parse6(&[0x03, 0x01, 0x20, 0x20]).is_err());
+        // ...but 0/0 is the match-all prefix
+        assert!(parse6(&[0x03, 0x01, 0x00, 0x00]).is_ok());
         assert!(parse6(&[0x05, 0x01, 0x20, 0x00, 0x20, 0x01]).is_err());
     }
 
@@ -581,7 +618,7 @@ mod tests {
         let data = [0x03, 0x05, 0x81, 0x50, 0x03, 0x06, 0x81, 0x35];
         let (_, used) = parse4(&data).unwrap();
         assert_eq!(used, 4);
-        assert_eq!(FlowSpecNlri::parse_list(&data, Afi::Ipv4).unwrap().len(), 2);
+        assert_eq!(FlowSpecNlri::parse_list(&data, Afi::Ipv4).unwrap().nlris.len(), 2);
     }
 
     #[test]
@@ -602,6 +639,21 @@ mod tests {
         // Prefix longer than 32 bits, and prefix bytes missing
         assert!(parse4(&[0x06, 0x01, 0x28, 1, 2, 3, 4]).is_err());
         assert!(parse4(&[0x03, 0x01, 0x18, 0xC0]).is_err());
+    }
+
+    #[test]
+    fn test_parse_list_skips_malformed_nlri() {
+        // dport =80, then an NLRI with unknown component type 14, then sport =53
+        let data = [
+            0x03, 0x05, 0x81, 0x50, 0x03, 0x0e, 0x81, 0x50, 0x03, 0x06, 0x81, 0x35,
+        ];
+        let list = FlowSpecNlri::parse_list(&data, Afi::Ipv4).unwrap();
+        assert_eq!(list.nlris.len(), 2);
+        assert_eq!(list.malformed.len(), 1);
+        assert!(matches!(list.nlris[1].components[0], Component::SourcePort(_)));
+
+        // A length prefix that overruns the data cannot be skipped
+        assert!(FlowSpecNlri::parse_list(&[0x03, 0x05, 0x81, 0x50, 0x09, 0x05], Afi::Ipv4).is_err());
     }
 
     #[test]

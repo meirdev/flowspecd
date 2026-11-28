@@ -4,7 +4,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::attributes::PathAttribute;
-use super::flowspec::FlowSpecNlri;
+use super::flowspec::NlriList;
 use super::{
     ErrorCode, Header, MessageType, Notification, Open, Update, BGP_HEADER_LEN, BGP_MARKER,
     BGP_MAX_MESSAGE_LEN, BGP_VERSION,
@@ -144,13 +144,13 @@ pub struct Session {
     stream: TcpStream,
     /// Bytes received but not yet decoded into a message
     read_buf: Vec<u8>,
-    pub my_as: u16,
+    pub my_as: u32,
     pub bgp_id: u32,
     pub hold_time: u16,
 }
 
 impl Session {
-    pub fn new(stream: TcpStream, my_as: u16, bgp_id: u32, hold_time: u16) -> Self {
+    pub fn new(stream: TcpStream, my_as: u32, bgp_id: u32, hold_time: u16) -> Self {
         Self {
             stream,
             read_buf: Vec::new(),
@@ -165,17 +165,17 @@ impl Session {
         let body = open.to_bytes()?;
         let header = Header::new(MessageType::Open, body.len() as u16);
 
-        eprintln!(
-            "DEBUG: Sending OPEN - AS:{} BGP-ID:{:08X} Hold:{}",
+        debug!(
+            "Sending OPEN - AS:{} BGP-ID:{:08X} Hold:{}",
             self.my_as, self.bgp_id, self.hold_time
         );
         let header_bytes = header.to_bytes()?;
-        eprintln!(
-            "DEBUG: Header ({} bytes): {:02X?}",
+        debug!(
+            "Header ({} bytes): {:02X?}",
             header_bytes.len(),
             header_bytes
         );
-        eprintln!("DEBUG: OPEN body ({} bytes): {:02X?}", body.len(), body);
+        debug!("OPEN body ({} bytes): {:02X?}", body.len(), body);
 
         self.stream.write_all(&header_bytes).await?;
         self.stream.write_all(&body).await?;
@@ -200,8 +200,8 @@ impl Session {
         let body = notification.to_bytes()?;
         let header = Header::new(MessageType::Notification, body.len() as u16);
 
-        eprintln!(
-            "DEBUG: Sending NOTIFICATION: {:?} subcode {}",
+        debug!(
+            "Sending NOTIFICATION: {:?} subcode {}",
             error_code, error_subcode
         );
         self.stream.write_all(&header.to_bytes()?).await?;
@@ -215,18 +215,18 @@ impl Session {
         let header = Header::new(MessageType::Update, body.len() as u16);
         let header_bytes = header.to_bytes()?;
 
-        eprintln!("DEBUG: Sending UPDATE ({} bytes body)", body.len());
-        eprintln!(
-            "DEBUG: Header ({} bytes): {:02X?}",
+        debug!("Sending UPDATE ({} bytes body)", body.len());
+        debug!(
+            "Header ({} bytes): {:02X?}",
             header_bytes.len(),
             header_bytes
         );
-        eprintln!("DEBUG: Body: {:02X?}", body);
+        debug!("Body: {:02X?}", body);
 
         self.stream.write_all(&header_bytes).await?;
         self.stream.write_all(&body).await?;
         self.stream.flush().await?;
-        eprintln!("DEBUG: UPDATE sent successfully");
+        debug!("UPDATE sent successfully");
         Ok(())
     }
 
@@ -255,8 +255,8 @@ impl Session {
 /// Extract FlowSpec NLRIs from UPDATE path attributes (announcements)
 pub fn extract_flowspec(
     attrs: &[PathAttribute],
-) -> std::result::Result<Vec<FlowSpecNlri>, DekuError> {
-    let mut nlris = Vec::new();
+) -> std::result::Result<NlriList, DekuError> {
+    let mut nlris = NlriList::default();
     for attr in attrs {
         if let PathAttribute::MpReachNlri(mp) = attr {
             if mp.is_flowspec() {
@@ -270,8 +270,8 @@ pub fn extract_flowspec(
 /// Extract withdrawn FlowSpec NLRIs from UPDATE path attributes
 pub fn extract_flowspec_withdrawals(
     attrs: &[PathAttribute],
-) -> std::result::Result<Vec<FlowSpecNlri>, DekuError> {
-    let mut nlris = Vec::new();
+) -> std::result::Result<NlriList, DekuError> {
+    let mut nlris = NlriList::default();
     for attr in attrs {
         if let PathAttribute::MpUnreachNlri(mp) = attr {
             if mp.is_flowspec() {
@@ -416,11 +416,11 @@ mod tests {
         let attrs =
             parse_path_attributes(&[0x80, 0x0E, 0x09, 0x00, 0x01, 0x86, 0x00, 0x00, 0x03, 0x05, 0x81, 0x50])
                 .unwrap();
-        assert!(extract_flowspec(&attrs).unwrap().is_empty());
+        assert!(extract_flowspec(&attrs).unwrap().nlris.is_empty());
 
         let attrs =
             parse_path_attributes(&[0x80, 0x0E, 0x09, 0x00, 0x01, 0x85, 0x00, 0x00, 0x03, 0x05, 0x81, 0x50])
                 .unwrap();
-        assert_eq!(extract_flowspec(&attrs).unwrap().len(), 1);
+        assert_eq!(extract_flowspec(&attrs).unwrap().nlris.len(), 1);
     }
 }
