@@ -1,0 +1,634 @@
+//! XDP backend: enforces FlowSpec rules in an eBPF program attached to the
+//! receive path of one or more interfaces, before the kernel network stack.
+//!
+//! The kernel side is `bpf/flowspec.bpf.c`, compiled by `build.rs` and
+//! embedded here. This module translates each [`Rule`] into the fixed-size
+//! [`FsRule`] the program scans, and replaces the ruleset by filling the
+//! inactive half of the `rules` map and then switching to it.
+//!
+//! Compared with nftables: packets are judged on ingress of the attached
+//! interfaces whether they are forwarded or addressed to this host; there is
+//! a fixed capacity ([`MAX_RULES`]); and the program detaches when the daemon
+//! exits for any reason, since the attachment is tied to the process.
+
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::sync::{Arc, Mutex};
+
+use aya::maps::{Array, HashMap as BpfHashMap, MapData, PerCpuHashMap, PerCpuValues};
+use aya::programs::{Xdp, XdpMode};
+use aya::{Ebpf, Pod};
+use log::{info, warn};
+use thiserror::Error;
+
+use crate::rule::{AddrMatch, BitMatch, Family, RangeSet, Rule, RuleId, Verdict};
+
+use super::{Backend, BackendError, RuleStats, StatsSource};
+
+/// Rules one ruleset can hold (FS_MAX_RULES in the eBPF program)
+pub const MAX_RULES: usize = 512;
+/// Value ranges per numeric field (FS_MAX_RANGES)
+const MAX_RANGES: usize = 4;
+/// Alternatives per bitmask field (FS_MAX_BITS)
+const MAX_BITS: usize = 4;
+
+const VERDICT_ACCEPT: u8 = 0;
+const VERDICT_DROP: u8 = 1;
+const VERDICT_LIMIT_BYTES: u8 = 2;
+const VERDICT_LIMIT_PACKETS: u8 = 3;
+
+/// Highest rate the token bucket arithmetic handles without overflow
+/// (units per second); anything above is not a meaningful limit anyway
+const MAX_RATE: u64 = 10_000_000_000_000;
+/// A byte bucket must at least admit one full-size Ethernet frame
+const MIN_BYTE_BURST: u64 = 1514;
+
+#[derive(Debug, Error)]
+pub enum XdpError {
+    #[error("not expressible in XDP: {0}")]
+    Unsupported(String),
+    #[error("{0} rules exceed the XDP capacity of {MAX_RULES}")]
+    TooManyRules(usize),
+    #[error("{0}")]
+    Kernel(String),
+}
+
+fn kernel(context: &str, error: impl std::fmt::Display) -> XdpError {
+    XdpError::Kernel(format!("{}: {}", context, error))
+}
+
+/// Inclusive range of values (`struct fs_range`)
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct FsRange {
+    lo: u32,
+    hi: u32,
+}
+
+/// `(field & mask) == value` (`struct fs_bits`)
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct FsBits {
+    mask: u16,
+    value: u16,
+}
+
+/// One compiled rule (`struct fs_rule`). The layout must match the C
+/// definition field for field; the size is asserted on both sides.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct FsRule {
+    id: u64,
+    rate: u64,
+    burst: u64,
+    family: u8,
+    verdict: u8,
+    set_dscp: u8,
+    dscp: u8,
+    has_dst: u8,
+    has_src: u8,
+    n_proto: u8,
+    n_port: u8,
+    n_dport: u8,
+    n_sport: u8,
+    n_icmp_type: u8,
+    n_icmp_code: u8,
+    n_len: u8,
+    n_dscp: u8,
+    n_flow: u8,
+    n_tcp: u8,
+    n_frag: u8,
+    pad: [u8; 7],
+    /// Network byte order; IPv4 in the first four bytes
+    dst: [u8; 16],
+    dst_mask: [u8; 16],
+    src: [u8; 16],
+    src_mask: [u8; 16],
+    proto: [FsRange; MAX_RANGES],
+    port: [FsRange; MAX_RANGES],
+    dport: [FsRange; MAX_RANGES],
+    sport: [FsRange; MAX_RANGES],
+    icmp_type: [FsRange; MAX_RANGES],
+    icmp_code: [FsRange; MAX_RANGES],
+    len: [FsRange; MAX_RANGES],
+    dscp_match: [FsRange; MAX_RANGES],
+    flow: [FsRange; MAX_RANGES],
+    tcp: [FsBits; MAX_BITS],
+    frag: [FsBits; MAX_BITS],
+}
+const _: () = assert!(size_of::<FsRule>() == 432);
+
+/// Per-CPU counters of one rule (`struct fs_stats`)
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+struct FsStats {
+    matched_packets: u64,
+    matched_bytes: u64,
+    dropped_packets: u64,
+    dropped_bytes: u64,
+}
+
+/// Token bucket of a rate-limited rule (`struct fs_bucket`)
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+struct FsBucket {
+    last_ns: u64,
+    tokens: u64,
+}
+
+/// Which half of the rules map is live (`struct fs_active`)
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+struct FsActive {
+    base: u32,
+    count: u32,
+}
+
+// SAFETY: plain `repr(C)` structs of integers with no padding bytes
+unsafe impl Pod for FsRule {}
+unsafe impl Pod for FsStats {}
+unsafe impl Pod for FsBucket {}
+unsafe impl Pod for FsActive {}
+
+/// Translate a rule into the form the eBPF program scans
+fn compile(rule: &Rule) -> Result<FsRule, XdpError> {
+    let m = &rule.matches;
+    let mut out = FsRule {
+        id: rule.id.as_u64(),
+        family: match m.family {
+            Family::Ipv4 => 4,
+            Family::Ipv6 => 6,
+        },
+        ..FsRule::default()
+    };
+
+    if let Some(addr) = &m.dst {
+        out.has_dst = 1;
+        (out.dst, out.dst_mask) = address(addr);
+    }
+    if let Some(addr) = &m.src {
+        out.has_src = 1;
+        (out.src, out.src_mask) = address(addr);
+    }
+
+    out.n_proto = ranges("protocol", &m.protocol, &mut out.proto)?;
+    out.n_port = ranges("port", &m.port, &mut out.port)?;
+    out.n_dport = ranges("destination-port", &m.dst_port, &mut out.dport)?;
+    out.n_sport = ranges("source-port", &m.src_port, &mut out.sport)?;
+    out.n_icmp_type = ranges("icmp-type", &m.icmp_type, &mut out.icmp_type)?;
+    out.n_icmp_code = ranges("icmp-code", &m.icmp_code, &mut out.icmp_code)?;
+    out.n_len = ranges("packet-length", &m.packet_len, &mut out.len)?;
+    out.n_dscp = ranges("dscp", &m.dscp, &mut out.dscp_match)?;
+    out.n_flow = ranges("flow-label", &m.flow_label, &mut out.flow)?;
+    out.n_tcp = bits("tcp-flags", &m.tcp_flags, &mut out.tcp)?;
+    out.n_frag = bits("fragment", &m.fragment, &mut out.frag)?;
+
+    let limit = |rate: u64, min_burst: u64| {
+        let rate = rate.min(MAX_RATE);
+        // The bucket holds one second of traffic
+        (rate, rate.max(min_burst))
+    };
+    match rule.action.verdict {
+        Verdict::Accept => out.verdict = VERDICT_ACCEPT,
+        Verdict::Drop => out.verdict = VERDICT_DROP,
+        Verdict::LimitBytes(rate) => {
+            out.verdict = VERDICT_LIMIT_BYTES;
+            (out.rate, out.burst) = limit(rate, MIN_BYTE_BURST);
+        }
+        Verdict::LimitPackets(rate) => {
+            out.verdict = VERDICT_LIMIT_PACKETS;
+            (out.rate, out.burst) = limit(rate, 1);
+        }
+    }
+    if let Some(dscp) = rule.action.dscp {
+        out.set_dscp = 1;
+        out.dscp = dscp & 0x3f;
+    }
+
+    Ok(out)
+}
+
+/// Address and mask as 16 network-order bytes
+fn address(addr: &AddrMatch) -> ([u8; 16], [u8; 16]) {
+    let (mut value, mut mask) = ([0u8; 16], [0u8; 16]);
+    match addr {
+        AddrMatch::V4 { addr, len } => {
+            let bits = u32::MAX.checked_shl(32 - *len as u32).unwrap_or(0);
+            value[..4].copy_from_slice(&addr.octets());
+            mask[..4].copy_from_slice(&bits.to_be_bytes());
+        }
+        AddrMatch::V6 { value: v, mask: m } => {
+            value = v.octets();
+            mask = m.octets();
+        }
+    }
+    (value, mask)
+}
+
+fn ranges(
+    name: &str,
+    set: &Option<RangeSet>,
+    out: &mut [FsRange; MAX_RANGES],
+) -> Result<u8, XdpError> {
+    let Some(set) = set else {
+        return Ok(0);
+    };
+    let ranges = set.ranges();
+    if ranges.len() > MAX_RANGES {
+        return Err(XdpError::Unsupported(format!(
+            "{} with {} separate ranges (at most {})",
+            name,
+            ranges.len(),
+            MAX_RANGES
+        )));
+    }
+    for (slot, &(lo, hi)) in out.iter_mut().zip(ranges) {
+        *slot = FsRange { lo, hi };
+    }
+    Ok(ranges.len() as u8)
+}
+
+fn bits(
+    name: &str,
+    tests: &Option<Vec<BitMatch>>,
+    out: &mut [FsBits; MAX_BITS],
+) -> Result<u8, XdpError> {
+    let Some(tests) = tests else {
+        return Ok(0);
+    };
+    if tests.len() > MAX_BITS {
+        return Err(XdpError::Unsupported(format!(
+            "{} with {} alternatives (at most {})",
+            name,
+            tests.len(),
+            MAX_BITS
+        )));
+    }
+    for (slot, test) in out.iter_mut().zip(tests) {
+        *slot = FsBits {
+            mask: test.mask,
+            value: test.value,
+        };
+    }
+    Ok(tests.len() as u8)
+}
+
+type StatsMap = PerCpuHashMap<MapData, u64, FsStats>;
+
+/// The loaded program and its maps
+struct Kernel {
+    /// Owns the program and its attachments; dropping it detaches them
+    _ebpf: Ebpf,
+    rules: Array<MapData, FsRule>,
+    active: Array<MapData, FsActive>,
+    /// Shared with the metrics thread
+    stats: Arc<Mutex<StatsMap>>,
+    buckets: BpfHashMap<MapData, u64, FsBucket>,
+    /// First index of the half of `rules` the program reads now
+    live_base: u32,
+    /// Rules installed now, with the (rate, burst) of the limited ones
+    installed: HashMap<u64, Option<(u64, u64)>>,
+}
+
+pub struct XdpBackend {
+    /// `None` in dry-run mode: rules are compiled and reported, not loaded
+    kernel: Option<Kernel>,
+}
+
+impl XdpBackend {
+    /// A backend that validates rules but touches nothing
+    pub fn dry_run() -> Self {
+        Self { kernel: None }
+    }
+
+    /// Load the program and attach it to every interface in `interfaces`
+    pub fn attach(interfaces: &[String], mode: XdpMode) -> Result<Self, XdpError> {
+        if interfaces.is_empty() {
+            return Err(XdpError::Kernel(
+                "no interface given to attach to".to_string(),
+            ));
+        }
+
+        let object = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/flowspec.bpf.o"));
+        let mut ebpf = Ebpf::load(object).map_err(|e| kernel("loading the XDP program", e))?;
+
+        let program: &mut Xdp = ebpf
+            .program_mut("flowspec")
+            .ok_or_else(|| XdpError::Kernel("XDP program missing from the object".to_string()))?
+            .try_into()
+            .map_err(|e| kernel("XDP program has the wrong type", e))?;
+        program
+            .load()
+            .map_err(|e| kernel("the kernel rejected the XDP program", e))?;
+
+        for name in interfaces {
+            let c_name = CString::new(name.as_str())
+                .map_err(|e| kernel(&format!("interface name {:?}", name), e))?;
+            program
+                .attach(&c_name, mode)
+                .map_err(|e| kernel(&format!("attaching to {}", name), e))?;
+            info!("XDP program attached to {}", name);
+        }
+
+        let mut take = |name: &str| {
+            ebpf.take_map(name)
+                .ok_or_else(|| XdpError::Kernel(format!("map {} missing from the object", name)))
+        };
+        let rules = Array::try_from(take("rules")?).map_err(|e| kernel("map rules", e))?;
+        let active = Array::try_from(take("active")?).map_err(|e| kernel("map active", e))?;
+        let stats = PerCpuHashMap::try_from(take("stats")?).map_err(|e| kernel("map stats", e))?;
+        let buckets = BpfHashMap::try_from(take("buckets")?).map_err(|e| kernel("map buckets", e))?;
+
+        Ok(Self {
+            kernel: Some(Kernel {
+                _ebpf: ebpf,
+                rules,
+                active,
+                stats: Arc::new(Mutex::new(stats)),
+                buckets,
+                live_base: 0,
+                installed: HashMap::new(),
+            }),
+        })
+    }
+
+    fn commit_rules(&mut self, rules: &[Rule]) -> Result<(), XdpError> {
+        if rules.len() > MAX_RULES {
+            return Err(XdpError::TooManyRules(rules.len()));
+        }
+        // Compile everything before touching the kernel
+        let compiled = rules.iter().map(compile).collect::<Result<Vec<_>, _>>()?;
+
+        let Some(kernel_state) = self.kernel.as_mut() else {
+            println!("  [dry-run] xdp: {} rules", compiled.len());
+            for rule in &compiled {
+                println!("  [dry-run] xdp: {}", RuleId::from_u64(rule.id));
+            }
+            return Ok(());
+        };
+        kernel_state.install(&compiled)
+    }
+}
+
+impl Kernel {
+    fn install(&mut self, compiled: &[FsRule]) -> Result<(), XdpError> {
+        let cpus = aya::util::nr_cpus()
+            .map_err(|(what, e)| kernel(what, e))?
+            .get() as usize;
+        let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 1. Write the new ruleset into the half the program is not reading
+        let base = if self.live_base == 0 {
+            MAX_RULES as u32
+        } else {
+            0
+        };
+        for (i, rule) in compiled.iter().enumerate() {
+            self.rules
+                .set(base + i as u32, rule, 0)
+                .map_err(|e| kernel("writing a rule", e))?;
+        }
+
+        // 2. Give new rules their counters and limiter state. A rule that
+        //    was already installed keeps both, unless its rate changed.
+        let mut next: HashMap<u64, Option<(u64, u64)>> = HashMap::new();
+        for rule in compiled {
+            let limit = matches!(rule.verdict, VERDICT_LIMIT_BYTES | VERDICT_LIMIT_PACKETS)
+                .then_some((rule.rate, rule.burst));
+            let previous = self.installed.get(&rule.id);
+
+            if previous.is_none() {
+                let zero = PerCpuValues::try_from(vec![FsStats::default(); cpus])
+                    .map_err(|e| kernel("per-CPU counters", e))?;
+                stats
+                    .insert(&rule.id, zero, 0)
+                    .map_err(|e| kernel("creating rule counters", e))?;
+            }
+            if let Some((_, burst)) = limit {
+                if previous != Some(&limit) {
+                    // Start with a full bucket
+                    let bucket = FsBucket {
+                        last_ns: 0,
+                        tokens: burst,
+                    };
+                    self.buckets
+                        .insert(&rule.id, &bucket, 0)
+                        .map_err(|e| kernel("creating a rate limiter", e))?;
+                }
+            }
+            next.insert(rule.id, limit);
+        }
+
+        // 3. Switch. One 8-byte write: the program sees the old ruleset or
+        //    the new one, never part of each.
+        let active = FsActive {
+            base,
+            count: compiled.len() as u32,
+        };
+        self.active
+            .set(0, &active, 0)
+            .map_err(|e| kernel("activating the ruleset", e))?;
+        self.live_base = base;
+
+        // 4. Drop the state of rules that are gone. Failures here only leak
+        //    a map entry until the next commit.
+        for (id, limit) in &self.installed {
+            if !next.contains_key(id) {
+                if let Err(e) = stats.remove(id) {
+                    warn!("XDP: could not remove counters of {}: {}", RuleId::from_u64(*id), e);
+                }
+            }
+            if limit.is_some() && !matches!(next.get(id), Some(Some(_))) {
+                if let Err(e) = self.buckets.remove(id) {
+                    warn!("XDP: could not remove limiter of {}: {}", RuleId::from_u64(*id), e);
+                }
+            }
+        }
+        self.installed = next;
+
+        Ok(())
+    }
+}
+
+impl Backend for XdpBackend {
+    fn check(&self, rule: &Rule) -> Result<(), BackendError> {
+        compile(rule)?;
+        Ok(())
+    }
+
+    fn commit(&mut self, rules: &[Rule]) -> Result<(), BackendError> {
+        Ok(self.commit_rules(rules)?)
+    }
+
+    fn max_rules(&self) -> Option<usize> {
+        Some(MAX_RULES)
+    }
+
+    fn stats_source(&self) -> StatsSource {
+        let Some(kernel_state) = &self.kernel else {
+            return Box::new(Vec::new);
+        };
+        let stats = Arc::clone(&kernel_state.stats);
+
+        Box::new(move || {
+            let stats = stats.lock().unwrap_or_else(|e| e.into_inner());
+            let mut rules: Vec<RuleStats> = stats
+                .iter()
+                .filter_map(Result::ok)
+                .map(|(id, per_cpu)| {
+                    // The total is the sum over CPUs
+                    let mut total = RuleStats {
+                        rule: RuleId::from_u64(id).to_string(),
+                        ..RuleStats::default()
+                    };
+                    for cpu in per_cpu.iter() {
+                        total.matched_packets += cpu.matched_packets;
+                        total.matched_bytes += cpu.matched_bytes;
+                        total.dropped_packets += cpu.dropped_packets;
+                        total.dropped_bytes += cpu.dropped_bytes;
+                    }
+                    total
+                })
+                .collect();
+            rules.sort_by(|a, b| a.rule.cmp(&b.rule));
+            rules
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bgp::flowspec::FlowSpecNlri;
+    use crate::bgp::Afi;
+
+    const DISCARD: [u8; 8] = [0x80, 0x06, 0, 0, 0, 0, 0, 0];
+
+    /// Compile wire-format NLRI components into a rule
+    fn rule(afi: Afi, components: &[u8], communities: &[u8]) -> Rule {
+        let mut nlri = vec![components.len() as u8];
+        nlri.extend_from_slice(components);
+        let (nlri, _) = FlowSpecNlri::parse(&nlri, afi).unwrap();
+        Rule::compile(&nlri, communities).unwrap()
+    }
+
+    fn rate(type_low: u8, rate: f32) -> Vec<u8> {
+        let mut c = vec![0x80, type_low, 0, 0];
+        c.extend_from_slice(&rate.to_be_bytes());
+        c
+    }
+
+    #[test]
+    fn test_ipv4_prefix_and_ports() {
+        // dest 10.1.2.0/24, protocol =6, dport >=1024 AND <=2000
+        let r = compile(&rule(
+            Afi::Ipv4,
+            &[0x01, 0x18, 10, 1, 2, 0x03, 0x81, 0x06, 0x05, 0x13, 0x04, 0x00, 0xd5, 0x07, 0xd0],
+            &DISCARD,
+        ))
+        .unwrap();
+
+        assert_eq!((r.family, r.verdict), (4, VERDICT_DROP));
+        assert_eq!((r.has_dst, r.has_src), (1, 0));
+        assert_eq!(&r.dst[..4], &[10, 1, 2, 0]);
+        assert_eq!(&r.dst_mask[..4], &[255, 255, 255, 0]);
+        // Words 1..3 stay zero so the IPv4 compare ignores them
+        assert_eq!(&r.dst_mask[4..], &[0; 12]);
+        assert_eq!(r.n_proto, 1);
+        assert_eq!(r.proto[0], FsRange { lo: 6, hi: 6 });
+        assert_eq!(r.n_dport, 1);
+        assert_eq!(r.dport[0], FsRange { lo: 1024, hi: 2000 });
+        assert_eq!((r.n_sport, r.n_port, r.n_tcp, r.n_frag), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn test_ipv6_offset_prefix() {
+        // source bits 64..104
+        let r = compile(&rule(
+            Afi::Ipv6,
+            &[0x02, 0x68, 0x40, 0x12, 0x34, 0x56, 0x78, 0x9a],
+            &DISCARD,
+        ))
+        .unwrap();
+        assert_eq!(r.family, 6);
+        assert_eq!(r.has_src, 1);
+        assert_eq!(&r.src[8..13], &[0x12, 0x34, 0x56, 0x78, 0x9a]);
+        assert_eq!(&r.src_mask[..8], &[0; 8]);
+        assert_eq!(&r.src_mask[8..13], &[0xff; 5]);
+        assert_eq!(&r.src_mask[13..], &[0; 3]);
+    }
+
+    #[test]
+    fn test_bit_tests() {
+        // tcp-flags: SYN set AND ACK clear; fragment: not last-fragment
+        let r = compile(&rule(
+            Afi::Ipv4,
+            &[0x09, 0x01, 0x02, 0xc2, 0x10, 0x0c, 0x82, 0x08],
+            &DISCARD,
+        ))
+        .unwrap();
+        assert_eq!(r.n_tcp, 1);
+        assert_eq!(r.tcp[0], FsBits { mask: 0x12, value: 0x02 });
+        // Every fragment test is expressible: the program compares the bits
+        assert_eq!(r.n_frag, 1);
+        assert_eq!(r.frag[0], FsBits { mask: 0x08, value: 0 });
+
+        // A flag bit above the low 8, which nftables cannot match
+        let r = compile(&rule(Afi::Ipv4, &[0x09, 0x91, 0x01, 0x00], &DISCARD)).unwrap();
+        assert_eq!(r.tcp[0], FsBits { mask: 0x100, value: 0x100 });
+    }
+
+    #[test]
+    fn test_actions() {
+        let port = [0x05, 0x81, 0x50];
+        let r = compile(&rule(Afi::Ipv4, &port, &[])).unwrap();
+        assert_eq!((r.verdict, r.set_dscp), (VERDICT_ACCEPT, 0));
+
+        let r = compile(&rule(Afi::Ipv4, &port, &rate(0x06, 125000.0))).unwrap();
+        assert_eq!((r.verdict, r.rate, r.burst), (VERDICT_LIMIT_BYTES, 125000, 125000));
+
+        // A slow byte limit still admits whole packets
+        let r = compile(&rule(Afi::Ipv4, &port, &rate(0x06, 300.0))).unwrap();
+        assert_eq!((r.rate, r.burst), (300, MIN_BYTE_BURST));
+
+        let r = compile(&rule(Afi::Ipv4, &port, &rate(0x0c, 50.0))).unwrap();
+        assert_eq!((r.verdict, r.rate, r.burst), (VERDICT_LIMIT_PACKETS, 50, 50));
+
+        // An absurd rate is clamped rather than overflowing the bucket maths
+        let r = compile(&rule(Afi::Ipv4, &port, &rate(0x06, 1e30))).unwrap();
+        assert_eq!(r.rate, MAX_RATE);
+
+        let mark = [0x80, 0x09, 0, 0, 0, 0, 0, 46];
+        let r = compile(&rule(Afi::Ipv4, &port, &mark)).unwrap();
+        assert_eq!((r.verdict, r.set_dscp, r.dscp), (VERDICT_ACCEPT, 1, 46));
+    }
+
+    #[test]
+    fn test_too_many_ranges_is_refused() {
+        // dport =1 OR =3 OR =5 OR =7 OR =9: five separate ranges
+        let five = [0x05, 0x01, 1, 0x01, 3, 0x01, 5, 0x01, 7, 0x81, 9];
+        assert!(matches!(
+            compile(&rule(Afi::Ipv4, &five, &DISCARD)),
+            Err(XdpError::Unsupported(_))
+        ));
+        // Four are fine, and adjacent values merge into one range
+        let four = [0x05, 0x01, 1, 0x01, 3, 0x01, 5, 0x81, 7];
+        assert_eq!(compile(&rule(Afi::Ipv4, &four, &DISCARD)).unwrap().n_dport, 4);
+        let adjacent = [0x05, 0x01, 1, 0x01, 2, 0x01, 3, 0x01, 4, 0x81, 5];
+        let r = compile(&rule(Afi::Ipv4, &adjacent, &DISCARD)).unwrap();
+        assert_eq!((r.n_dport, r.dport[0]), (1, FsRange { lo: 1, hi: 5 }));
+    }
+
+    #[test]
+    fn test_dry_run_backend() {
+        let mut backend = XdpBackend::dry_run();
+        let a = rule(Afi::Ipv4, &[0x05, 0x81, 0x50], &DISCARD);
+        assert!(backend.check(&a).is_ok());
+        assert!(backend.commit(std::slice::from_ref(&a)).is_ok());
+        assert_eq!(backend.max_rules(), Some(MAX_RULES));
+        assert!(backend.stats_source()().is_empty());
+
+        let too_many = vec![a; MAX_RULES + 1];
+        assert!(backend.commit(&too_many).is_err());
+    }
+}

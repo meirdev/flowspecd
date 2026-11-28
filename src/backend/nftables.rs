@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+use serde::Deserialize;
 use thiserror::Error;
 
 use crate::rule::{
@@ -9,9 +10,9 @@ use crate::rule::{
     FRAG_IS_FRAGMENT, FRAG_LAST_FRAGMENT,
 };
 
-use super::Backend;
+use super::{Backend, BackendError, RuleStats, StatsSource};
 
-pub const TABLE_NAME: &str = "flowspec";
+const TABLE_NAME: &str = "flowspec";
 /// Scratch table name used to validate a rule with `nft --check`
 const CHECK_TABLE_NAME: &str = "flowspec_check";
 const CHAIN_NAME: &str = "filter";
@@ -21,8 +22,8 @@ const BASE_CHAIN_SPEC: &str = "{ type filter hook forward priority -10; policy a
 /// they keep their values when the ruleset around them is replaced.
 /// `_m` counts packets a rule matched without dropping them outright,
 /// `_d` counts packets it dropped.
-pub const MATCH_COUNTER_SUFFIX: &str = "_m";
-pub const DROP_COUNTER_SUFFIX: &str = "_d";
+const MATCH_COUNTER_SUFFIX: &str = "_m";
+const DROP_COUNTER_SUFFIX: &str = "_d";
 /// A rate-limited rule also owns the limiter `<rule id>_l`. As a named
 /// object its token bucket carries over when the ruleset is replaced.
 const LIMIT_SUFFIX: &str = "_l";
@@ -105,10 +106,8 @@ impl Nftables {
     }
 }
 
-impl Backend for Nftables {
-    type Error = NftError;
-
-    fn check(&self, rule: &Rule) -> Result<(), Self::Error> {
+impl Nftables {
+    fn check_rule(&self, rule: &Rule) -> Result<(), NftError> {
         let (body, _) = render_ruleset(CHECK_TABLE_NAME, std::slice::from_ref(rule))?;
         if self.dry_run {
             return Ok(());
@@ -125,7 +124,7 @@ impl Backend for Nftables {
         Self::run_script(&script, true)
     }
 
-    fn commit(&mut self, rules: &[Rule]) -> Result<(), Self::Error> {
+    fn commit_rules(&mut self, rules: &[Rule]) -> Result<(), NftError> {
         let (body, objects) = render_ruleset(TABLE_NAME, rules)?;
         let script = transaction(TABLE_NAME, &body, &objects, self.committed.as_ref());
 
@@ -143,6 +142,95 @@ impl Backend for Nftables {
         self.committed = Some(objects);
         Ok(())
     }
+}
+
+impl Backend for Nftables {
+    fn check(&self, rule: &Rule) -> Result<(), BackendError> {
+        Ok(self.check_rule(rule)?)
+    }
+
+    fn commit(&mut self, rules: &[Rule]) -> Result<(), BackendError> {
+        Ok(self.commit_rules(rules)?)
+    }
+
+    fn stats_source(&self) -> StatsSource {
+        if self.dry_run {
+            return Box::new(Vec::new);
+        }
+        Box::new(|| {
+            let output = Command::new("nft")
+                .args(["-j", "list", "table", "inet", TABLE_NAME])
+                .output();
+            match output {
+                Ok(o) if o.status.success() => parse_stats(&String::from_utf8_lossy(&o.stdout)),
+                _ => Vec::new(),
+            }
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct NftOutput {
+    nftables: Vec<NftObject>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum NftObject {
+    Counter { counter: NamedCounter },
+    Other(serde_json::Value),
+}
+
+/// A named counter object, as listed by `nft -j`
+#[derive(Debug, Deserialize)]
+struct NamedCounter {
+    name: String,
+    table: String,
+    packets: u64,
+    bytes: u64,
+}
+
+/// Turn `nft -j list table` output into per-rule counters.
+///
+/// A drop rule has only `<id>_d`, an accept rule only `<id>_m`, a
+/// rate-limited rule both. A rule's matched total is whichever counter saw
+/// every packet: `_m` when present, else `_d`.
+fn parse_stats(json: &str) -> Vec<RuleStats> {
+    let Ok(output) = serde_json::from_str::<NftOutput>(json) else {
+        return Vec::new();
+    };
+
+    let mut rules: BTreeMap<String, (Option<NamedCounter>, Option<NamedCounter>)> = BTreeMap::new();
+    for object in output.nftables {
+        let NftObject::Counter { counter } = object else {
+            continue;
+        };
+        if counter.table != TABLE_NAME {
+            continue;
+        }
+        if let Some(rule) = counter.name.strip_suffix(MATCH_COUNTER_SUFFIX) {
+            let rule = rule.to_string();
+            rules.entry(rule).or_default().0 = Some(counter);
+        } else if let Some(rule) = counter.name.strip_suffix(DROP_COUNTER_SUFFIX) {
+            let rule = rule.to_string();
+            rules.entry(rule).or_default().1 = Some(counter);
+        }
+    }
+
+    rules
+        .into_iter()
+        .map(|(rule, (matched, dropped))| {
+            let total = matched.as_ref().or(dropped.as_ref());
+            RuleStats {
+                rule,
+                matched_packets: total.map_or(0, |c| c.packets),
+                matched_bytes: total.map_or(0, |c| c.bytes),
+                dropped_packets: dropped.as_ref().map_or(0, |c| c.packets),
+                dropped_bytes: dropped.as_ref().map_or(0, |c| c.bytes),
+            }
+        })
+        .collect()
 }
 
 /// Build the script that replaces the table content with `body`.
@@ -866,10 +954,10 @@ mod tests {
     fn test_dry_run_commit_tracks_state() {
         let mut backend = Nftables::new(true);
         let a = rule(Afi::Ipv4, &[0x05, 0x81, 0x50], &DISCARD);
-        assert!(backend.check(&a).is_ok());
-        backend.commit(std::slice::from_ref(&a)).unwrap();
+        assert!(backend.check_rule(&a).is_ok());
+        backend.commit_rules(std::slice::from_ref(&a)).unwrap();
         assert_eq!(backend.committed.as_ref().unwrap().counters.len(), 1);
-        backend.commit(&[]).unwrap();
+        backend.commit_rules(&[]).unwrap();
         assert_eq!(backend.committed, Some(Objects::default()));
     }
 
@@ -879,8 +967,47 @@ mod tests {
         // A flag bit above the low 8 that nft's `tcp flags` covers
         let high_flag_bit = rule(Afi::Ipv4, &[0x09, 0x91, 0x01, 0x00], &DISCARD);
         assert!(matches!(
-            backend.check(&high_flag_bit),
+            backend.check_rule(&high_flag_bit),
             Err(NftError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn test_parse_stats() {
+        // Shape of `nft -j list table inet flowspec`: metainfo, table, named
+        // counters, chains and rules mixed in one array
+        let json = r#"{"nftables": [
+            {"metainfo": {"version": "1.0.9", "json_schema_version": 1}},
+            {"table": {"family": "inet", "name": "flowspec", "handle": 1}},
+            {"counter": {"family": "inet", "name": "fs_aa_d", "table": "flowspec", "handle": 2, "packets": 7, "bytes": 700}},
+            {"counter": {"family": "inet", "name": "fs_bb_m", "table": "flowspec", "handle": 3, "packets": 100, "bytes": 9000}},
+            {"counter": {"family": "inet", "name": "fs_bb_d", "table": "flowspec", "handle": 4, "packets": 40, "bytes": 3600}},
+            {"counter": {"family": "inet", "name": "fs_cc_m", "table": "flowspec", "handle": 5, "packets": 3, "bytes": 180}},
+            {"counter": {"family": "inet", "name": "unrelated", "table": "flowspec", "handle": 6, "packets": 1, "bytes": 1}},
+            {"counter": {"family": "inet", "name": "fs_zz_d", "table": "other", "handle": 7, "packets": 1, "bytes": 1}},
+            {"chain": {"family": "inet", "table": "flowspec", "name": "filter", "handle": 8}},
+            {"rule": {"family": "inet", "table": "flowspec", "chain": "filter", "handle": 9, "expr": []}}
+        ]}"#;
+
+        let stats = |name: &str, m: (u64, u64), d: (u64, u64)| RuleStats {
+            rule: name.to_string(),
+            matched_packets: m.0,
+            matched_bytes: m.1,
+            dropped_packets: d.0,
+            dropped_bytes: d.1,
+        };
+        assert_eq!(
+            parse_stats(json),
+            vec![
+                // drop rule: everything matched was dropped
+                stats("fs_aa", (7, 700), (7, 700)),
+                // rate limit: 100 matched, 40 of them over the limit
+                stats("fs_bb", (100, 9000), (40, 3600)),
+                // accept rule: nothing dropped
+                stats("fs_cc", (3, 180), (0, 0)),
+            ]
+        );
+        assert!(parse_stats("").is_empty());
+        assert!(parse_stats("{}").is_empty());
     }
 }

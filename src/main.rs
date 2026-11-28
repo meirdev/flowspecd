@@ -1,13 +1,12 @@
-#[macro_use]
-mod log;
-
 mod backend;
 mod bgp;
 mod metrics;
 mod rib;
 mod rule;
 
+use log::{debug, error, info, warn};
 use backend::nftables::Nftables;
+use backend::xdp::XdpBackend;
 use backend::Backend;
 use bgp::attributes::PathAttribute;
 use bgp::command::{parse_pipe_command, PipeCommand};
@@ -28,8 +27,21 @@ use tokio::sync::mpsc;
 
 #[derive(Parser, Debug)]
 #[command(name = "flowspecd")]
-#[command(about = "BGP FlowSpec daemon with nftables backend")]
+#[command(about = "BGP FlowSpec daemon with nftables and XDP backends")]
 struct Args {
+    /// Where rules are enforced
+    #[arg(long, value_enum, default_value_t = BackendKind::Nftables)]
+    backend: BackendKind,
+
+    /// Interface to attach the XDP program to (repeat for several)
+    #[arg(long = "xdp-interface", value_name = "NAME")]
+    xdp_interfaces: Vec<String>,
+
+    /// How the XDP program is attached: default lets the kernel choose
+    /// (native if the driver supports it), skb is the slower generic mode
+    #[arg(long, value_enum, default_value_t = XdpModeArg::Default)]
+    xdp_mode: XdpModeArg,
+
     /// Local AS number (2- or 4-octet)
     #[arg(long, default_value_t = 65001)]
     my_as: u32,
@@ -66,9 +78,10 @@ struct Args {
     #[arg(long)]
     pipe: Option<String>,
 
-    /// Log verbosity: error, warn, info or debug
+    /// Log verbosity: off, error, warn, info, debug or trace.
+    /// The RUST_LOG environment variable, if set, takes precedence.
     #[arg(long, default_value = "info")]
-    log_level: log::Level,
+    log_level: log::LevelFilter,
 
     /// Address the metrics server binds to
     #[arg(long, default_value = "0.0.0.0")]
@@ -81,6 +94,41 @@ struct Args {
     /// Seconds to wait before starting a new session after one ends
     #[arg(long, default_value_t = 5)]
     restart_delay: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum BackendKind {
+    Nftables,
+    Xdp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum XdpModeArg {
+    Default,
+    Skb,
+    Driver,
+}
+
+/// Create the backend chosen on the command line
+fn create_backend(args: &Args) -> Result<Box<dyn Backend>, Box<dyn Error>> {
+    match args.backend {
+        BackendKind::Nftables => Ok(Box::new(Nftables::new(args.dry_run))),
+        BackendKind::Xdp if args.dry_run => Ok(Box::new(XdpBackend::dry_run())),
+        BackendKind::Xdp => {
+            if args.xdp_interfaces.is_empty() {
+                return Err("--backend xdp needs at least one --xdp-interface".into());
+            }
+            let mode = match args.xdp_mode {
+                XdpModeArg::Default => aya::programs::XdpMode::Default,
+                XdpModeArg::Skb => aya::programs::XdpMode::Skb,
+                XdpModeArg::Driver => aya::programs::XdpMode::Driver,
+            };
+            let backend = XdpBackend::attach(&args.xdp_interfaces, mode).map_err(|e| {
+                format!("{} (XDP needs root, or CAP_BPF and CAP_NET_ADMIN)", e)
+            })?;
+            Ok(Box::new(backend))
+        }
+    }
 }
 
 /// Parse BGP ID from dotted decimal (10.0.0.1) or hex (0x0A000001)
@@ -179,7 +227,7 @@ async fn drive(fsm: &mut Fsm, event: FsmEvent) -> Result<(), bgp::fsm::FsmError>
 
 /// Remove every installed rule. Returns false if the backend refused, in
 /// which case the caller should try again later.
-fn flush_rules<B: Backend>(rib: &mut Rib, backend: &mut B) -> bool {
+fn flush_rules<B: Backend + ?Sized>(rib: &mut Rib, backend: &mut B) -> bool {
     rib.clear();
     match backend.commit(&[]) {
         Ok(()) => true,
@@ -193,18 +241,21 @@ fn flush_rules<B: Backend>(rib: &mut Rib, backend: &mut B) -> bool {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
-    log::set_level(args.log_level);
+    env_logger::Builder::new()
+        .filter_level(args.log_level)
+        .parse_default_env()
+        .init();
 
     // Start from an empty ruleset. This also clears rules left behind by a
-    // previous run, and fails early if nftables cannot be programmed.
-    let mut backend = Nftables::new(args.dry_run);
+    // previous run, and fails early if the backend cannot be programmed.
+    let mut backend = create_backend(&args)?;
     if let Err(e) = backend.commit(&[]) {
-        return Err(format!("cannot initialize nftables: {}", e).into());
+        return Err(format!("cannot initialize the {:?} backend: {}", args.backend, e).into());
     }
 
     // Start metrics server if port is configured
     if let Some(port) = args.metrics_port {
-        metrics::start_server(&args.metrics_address, port);
+        metrics::start_server(&args.metrics_address, port, backend.stats_source());
     }
 
     // Create FSM configuration
@@ -231,12 +282,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let mut rib = Rib::new();
-    let result = run(&args, &mut fsm, &mut rib, &mut backend).await;
+    let result = run(&args, &mut fsm, &mut rib, backend.as_mut()).await;
 
     // Whatever ended the daemon, do not leave filtering behind that nothing
     // is maintaining any more
     info!("Removing installed rules");
-    flush_rules(&mut rib, &mut backend);
+    flush_rules(&mut rib, backend.as_mut());
     if let Some(ref pipe_path) = args.pipe {
         let _ = std::fs::remove_file(pipe_path);
     }
@@ -257,7 +308,7 @@ async fn shutdown_signal(sigint: &mut Signal, sigterm: &mut Signal) {
 /// A session that ends for any reason takes its rules with it (the routes
 /// are gone, RFC 4271 Section 8.2.2), and a new one is started after
 /// `--restart-delay`. Returns on SIGINT/SIGTERM or a `shutdown` command.
-async fn run<B: Backend>(
+async fn run<B: Backend + ?Sized>(
     args: &Args,
     fsm: &mut Fsm,
     rib: &mut Rib,
@@ -366,7 +417,7 @@ async fn run<B: Backend>(
 }
 
 /// Handle received UPDATE message
-fn handle_update<B: Backend>(update: &Update, rib: &mut Rib, backend: &mut B) {
+fn handle_update<B: Backend + ?Sized>(update: &Update, rib: &mut Rib, backend: &mut B) {
     info!("Received UPDATE");
     let parsed = update.parse_attributes().and_then(|attrs| {
         let announced = extract_flowspec(&attrs)?;
@@ -434,6 +485,15 @@ fn handle_update<B: Backend>(update: &Update, rib: &mut Rib, backend: &mut B) {
                 warn!("  Not installing: {}", e);
                 None
             }
+        };
+
+        // A backend with a fixed capacity cannot take one more new rule
+        let rule = match (rule, backend.max_rules()) {
+            (Some(rule), Some(max)) if !rib.contains(nlri) && rib.len() >= max => {
+                warn!("  Not installing {}: the backend holds at most {} rules", rule.id, max);
+                None
+            }
+            (rule, _) => rule,
         };
 
         if !rib.announce(nlri, rule).is_noop() {

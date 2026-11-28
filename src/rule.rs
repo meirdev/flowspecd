@@ -239,6 +239,18 @@ impl RuleId {
     }
 }
 
+impl RuleId {
+    /// The id as a number, for backends that key state by it
+    pub fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    /// Rebuild an id from [`RuleId::as_u64`]
+    pub fn from_u64(raw: u64) -> Self {
+        Self(raw)
+    }
+}
+
 impl fmt::Display for RuleId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "fs_{:016x}", self.0)

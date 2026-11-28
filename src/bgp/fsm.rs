@@ -1,5 +1,6 @@
 //! BGP Finite State Machine implementation per RFC 4271 Section 8
 
+use log::{debug, info, warn};
 use std::collections::HashMap;
 use std::time::Duration;
 
