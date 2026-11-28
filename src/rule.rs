@@ -334,11 +334,24 @@ fn compile_match(nlri: &FlowSpecNlri) -> Result<FlowMatch, CompileError> {
             (Component::PacketLength(v), _) => {
                 m.packet_len = Some(numeric("packet-length", v, MAX_PACKET_LEN)?)
             }
-            (Component::Dscp(v), _) => m.dscp = Some(numeric("dscp", v, MAX_DSCP)?),
-            (Component::TcpFlags(v), _) => {
-                m.tcp_flags = Some(bitmask("tcp-flags", v, TCP_FLAGS_BITS)?)
+            (Component::Dscp(v), _) => {
+                // "The six least significant bits contain the DSCP value.
+                // All other bits SHOULD be treated as 0." (Section 4.2.2.11)
+                let six_bits: Vec<NumericMatch> = v
+                    .iter()
+                    .map(|m| NumericMatch {
+                        op: m.op,
+                        value: m.value & MAX_DSCP as u64,
+                    })
+                    .collect();
+                m.dscp = Some(numeric("dscp", &six_bits, MAX_DSCP)?)
             }
-            (Component::Fragment(v), _) => m.fragment = Some(bitmask("fragment", v, frag_bits)?),
+            (Component::TcpFlags(v), _) => {
+                m.tcp_flags = Some(bitmask("tcp-flags", v, TCP_FLAGS_BITS, !TCP_FLAGS_BITS)?)
+            }
+            (Component::Fragment(v), _) => {
+                m.fragment = Some(bitmask("fragment", v, frag_bits, 0)?)
+            }
         }
     }
 
@@ -421,7 +434,19 @@ fn numeric(
 /// - neither:  at least one bit of the value is set
 /// - `not`:    no bit of the value is set
 /// - both:     at least one bit of the value is clear
-fn bit_term(m: &BitmaskMatch, field_bits: u16) -> Vec<BitMatch> {
+///
+/// `zero_bits` are positions the packet field never has set (the TCP data
+/// offset nibble, "always treated as 0"): a value asking for one of them
+/// can never be all-set.
+fn bit_term(m: &BitmaskMatch, field_bits: u16, zero_bits: u16) -> Vec<BitMatch> {
+    if m.op.match_ && (m.value as u16) & zero_bits != 0 {
+        return match m.op.not {
+            // "all set" is never true
+            false => vec![],
+            // ...so "not all set" always is
+            true => vec![BitMatch { mask: 0, value: 0 }],
+        };
+    }
     let value = (m.value as u16) & field_bits;
     let each_bit = (0..16).map(|i| 1u16 << i).filter(|bit| value & bit != 0);
 
@@ -451,6 +476,7 @@ fn bitmask(
     name: &'static str,
     matches: &[BitmaskMatch],
     field_bits: u16,
+    zero_bits: u16,
 ) -> Result<Vec<BitMatch>, CompileError> {
     let mut result: Vec<BitMatch> = Vec::new();
     let mut group: Option<Vec<BitMatch>> = None;
@@ -468,7 +494,7 @@ fn bitmask(
     };
 
     for m in matches {
-        let term = bit_term(m, field_bits);
+        let term = bit_term(m, field_bits, zero_bits);
         group = Some(match group {
             Some(current) if m.op.and => {
                 // AND of two alternative lists: every compatible pairing
@@ -553,8 +579,9 @@ fn compile_action(ext_communities: &[u8]) -> Result<Action, CompileError> {
             TrafficAction::TrafficMarking { dscp: value, .. } => {
                 dscp.get_or_insert(value);
             }
-            // Sampling is not implemented; the terminal bit needs no handling
-            // because rules are evaluated first-match
+            // Not implemented: sampling (S bit), and continuing with later
+            // rules after a match (T bit set). Evaluation always stops at
+            // the first matching rule.
             TrafficAction::Action { .. } => {}
             TrafficAction::RedirectAs2 { .. }
             | TrafficAction::RedirectIpv4 { .. }
@@ -714,7 +741,7 @@ mod tests {
     fn test_bitmask_terms() {
         const SYN: u64 = 0x02;
         const ACK: u64 = 0x10;
-        let one = |m| bitmask("f", &[m], TCP_FLAGS_BITS).unwrap();
+        let one = |m| bitmask("f", &[m], TCP_FLAGS_BITS, !TCP_FLAGS_BITS).unwrap();
 
         // match: SYN and ACK both set
         assert_eq!(
@@ -756,7 +783,7 @@ mod tests {
         let tests = bitmask(
             "f",
             &[bits(true, false, false, 0x02), bits(false, true, true, 0x10)],
-            TCP_FLAGS_BITS,
+            TCP_FLAGS_BITS, !TCP_FLAGS_BITS
         )
         .unwrap();
         assert_eq!(
@@ -769,16 +796,34 @@ mod tests {
 
         // SYN set AND SYN clear can never match
         assert_eq!(
-            bitmask(
-                "tcp-flags",
-                &[bits(true, false, false, 0x02), bits(false, true, true, 0x02)],
-                TCP_FLAGS_BITS
-            ),
+            bitmask("tcp-flags", &[bits(true, false, false, 0x02), bits(false, true, true, 0x02)], TCP_FLAGS_BITS, !TCP_FLAGS_BITS),
             Err(CompileError::Unsatisfiable("tcp-flags"))
         );
 
         // "any of no bits" is false
-        assert!(bitmask("f", &[bits(false, false, false, 0)], TCP_FLAGS_BITS).is_err());
+        assert!(bitmask("f", &[bits(false, false, false, 0)], TCP_FLAGS_BITS, !TCP_FLAGS_BITS).is_err());
+    }
+
+    #[test]
+    fn test_tcp_flag_bits_in_the_data_offset_never_match() {
+        // A 2-octet value with a bit in the data offset nibble, which the
+        // packet field never has set
+        let all = |not| bitmask("f", &[bits(true, not, false, 0x1002)], TCP_FLAGS_BITS, !TCP_FLAGS_BITS);
+        // "all of these set" can never be true...
+        assert_eq!(all(false), Err(CompileError::Unsatisfiable("f")));
+        // ...and "not all set" always is
+        assert_eq!(all(true).unwrap(), vec![BitMatch { mask: 0, value: 0 }]);
+        // "any set" just loses the impossible bit
+        let any = bitmask("f", &[bits(false, false, false, 0x1002)], TCP_FLAGS_BITS, !TCP_FLAGS_BITS);
+        assert_eq!(any.unwrap(), vec![BitMatch { mask: 0x02, value: 0x02 }]);
+    }
+
+    #[test]
+    fn test_dscp_uses_six_bits() {
+        // 0xEE with the two upper bits ignored is 46
+        let nlri = v4(vec![Component::Dscp(vec![num(false, false, true, false, 0xEE)])]);
+        let rule = Rule::compile(&nlri, &DISCARD).unwrap();
+        assert_eq!(rule.matches.dscp.unwrap().ranges(), &[(46, 46)]);
     }
 
     #[test]

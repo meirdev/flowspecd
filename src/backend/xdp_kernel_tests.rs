@@ -298,9 +298,23 @@ fn reference_matches(m: &FlowMatch, p: &Pkt) -> bool {
         Some(set) => set.contains(value),
     };
 
-    let has_ports = p.has_l4() && (p.proto == TCP || p.proto == UDP);
-    let has_tcp = p.has_l4() && p.proto == TCP;
-    let has_icmp = p.has_l4() && p.is_icmp();
+    // An IPv6 header chain longer than the program follows (six headers)
+    // leaves the upper-layer protocol, and so everything behind it, unknown.
+    // Components that need those fields then cannot match; the others can.
+    let fragment_header = p.v6 && p.frag != Frag::Whole;
+    let proto_known = !p.v6 || p.ext_headers + fragment_header as usize <= 6;
+    // The fragment header comes last in the chain; it is only seen if it
+    // is among the six
+    let fragment_seen = !p.v6 || p.ext_headers < 6;
+
+    let has_l4 = proto_known && p.has_l4();
+    let has_ports = has_l4 && (p.proto == TCP || p.proto == UDP);
+    let has_tcp = has_l4 && p.proto == TCP;
+    let has_icmp = has_l4 && p.is_icmp();
+    let proto_ok = match &m.protocol {
+        None => true,
+        Some(set) => proto_known && set.contains(p.proto as u32),
+    };
 
     // Port components never match without TCP/UDP ports
     let port_ok = |set: &Option<RangeSet>, value: u16| match set {
@@ -321,6 +335,7 @@ fn reference_matches(m: &FlowMatch, p: &Pkt) -> bool {
     };
 
     let mut frag_bits = match p.frag {
+        _ if !fragment_seen => 0,
         Frag::Whole => 0,
         Frag::First => FRAG_FIRST_FRAGMENT,
         Frag::Middle => FRAG_IS_FRAGMENT,
@@ -336,7 +351,7 @@ fn reference_matches(m: &FlowMatch, p: &Pkt) -> bool {
 
     addr_ok(&m.dst, &p.dst)
         && addr_ok(&m.src, &p.src)
-        && in_set(&m.protocol, p.proto as u32)
+        && proto_ok
         && any_port_ok
         && port_ok(&m.dst_port, p.dport)
         && port_ok(&m.src_port, p.sport)
@@ -865,6 +880,56 @@ fn framing_variants_are_parsed() {
     }
 }
 
+/// A packet whose IPv6 header chain cannot be followed to the end must
+/// still be judged by what is known about it, not let through unjudged.
+#[test]
+#[ignore = "needs root: run with `make test-xdp`"]
+fn unwalkable_ipv6_header_chain_is_still_filtered() {
+    let mut h = Harness::new();
+    let long_chain = || tcp6().with(|k| k.ext_headers = 8);
+
+    // Address, length, DSCP and flow label do not depend on the chain
+    h.check(
+        "destination 2001:db8:2::/48 then discard",
+        &[(long_chain(), XDP_DROP), (tcp6().with(|k| k.ext_headers = 6), XDP_DROP)],
+    );
+    h.check(
+        "destination ::/0 flow-label =7 then discard",
+        &[(long_chain().with(|k| k.flow = 7), XDP_DROP), (long_chain(), XDP_PASS)],
+    );
+    h.check(
+        "destination ::/0 dscp =46 then discard",
+        &[(long_chain().with(|k| k.dscp = 46), XDP_DROP)],
+    );
+
+    // The upper-layer protocol and the transport fields are unknown, so
+    // components on them do not match, whatever the bytes further in say
+    h.check(
+        "destination ::/0 next-header =tcp then discard",
+        &[(long_chain(), XDP_PASS), (tcp6().with(|k| k.ext_headers = 6), XDP_DROP)],
+    );
+    // 60 is the number of the extension header the walk stopped at
+    h.check(
+        "destination ::/0 next-header =60 then discard",
+        &[(long_chain(), XDP_PASS)],
+    );
+    h.check(
+        "destination ::/0 destination-port =80 then discard",
+        &[(long_chain(), XDP_PASS), (tcp6().with(|k| k.ext_headers = 6), XDP_DROP)],
+    );
+    h.check(
+        "destination ::/0 tcp-flags syn then discard",
+        &[(long_chain(), XDP_PASS)],
+    );
+
+    // One header that claims to be longer than the walk will follow
+    // (hdrlen 255 is 2048 bytes): the same applies
+    h.install_text(&["destination 2001:db8:2::/48 then discard"]);
+    let mut huge = tcp6().with(|k| k.ext_headers = 1).build();
+    huge[14 + 40 + 1] = 255;
+    assert_eq!(h.run(&huge).verdict, XDP_DROP);
+}
+
 #[test]
 #[ignore = "needs root: run with `make test-xdp`"]
 fn truncated_packets_never_fault() {
@@ -1349,7 +1414,7 @@ fn random_packet(rng: &mut Rng, v6: bool) -> Pkt {
     p.df = rng.chance(30);
     p.vlans = rng.pick(&[0, 0, 0, 1, 2]);
     p.ip_options = rng.pick(&[0, 0, 0, 1, 4]);
-    p.ext_headers = rng.pick(&[0, 0, 0, 1, 3]);
+    p.ext_headers = rng.pick(&[0, 0, 0, 1, 3, 5, 6, 7]);
     // A fragment that carries no transport header needs some payload
     if !p.has_l4() && p.payload == 0 {
         p.payload = 8;

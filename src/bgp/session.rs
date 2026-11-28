@@ -31,8 +31,12 @@ pub enum SessionError {
         data: Vec<u8>,
         reason: String,
     },
-    #[error("Malformed UPDATE: {0}")]
-    BadUpdate(String),
+    #[error("Malformed UPDATE: {reason}")]
+    BadUpdate {
+        /// Subcode for NOTIFICATION (ErrorCode::UpdateMessage)
+        subcode: u8,
+        reason: String,
+    },
     #[error("Malformed NOTIFICATION: {0}")]
     BadNotification(String),
 }
@@ -89,8 +93,10 @@ pub fn decode_message(buf: &[u8]) -> Result<Option<(Message, usize)>> {
     let message = match type_code {
         1 => Message::Open(decode_open(body)?),
         2 => {
-            let (_, update) = Update::from_bytes((body, 0))
-                .map_err(|e| SessionError::BadUpdate(e.to_string()))?;
+            let (_, update) = Update::from_bytes((body, 0)).map_err(|e| SessionError::BadUpdate {
+                subcode: update_error_subcode(body),
+                reason: e.to_string(),
+            })?;
             Message::Update(update)
         }
         3 => {
@@ -107,6 +113,30 @@ pub fn decode_message(buf: &[u8]) -> Result<Option<(Message, usize)>> {
     };
 
     Ok(Some((message, total_len)))
+}
+
+/// Which UPDATE error an unparseable body is: if the two length fields do
+/// not fit the message it is a Malformed Attribute List (1); if they do,
+/// the fault is in a prefix of the Withdrawn Routes or NLRI field, an
+/// Invalid Network Field (10) (RFC 4271 Section 6.3)
+fn update_error_subcode(body: &[u8]) -> u8 {
+    const MALFORMED_ATTRIBUTE_LIST: u8 = 1;
+    const INVALID_NETWORK_FIELD: u8 = 10;
+
+    let field = |at: usize| {
+        body.get(at..at + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
+    };
+    let Some(withdrawn_len) = field(0) else {
+        return MALFORMED_ATTRIBUTE_LIST;
+    };
+    let Some(attributes_len) = field(2 + withdrawn_len) else {
+        return MALFORMED_ATTRIBUTE_LIST;
+    };
+    if 4 + withdrawn_len + attributes_len > body.len() {
+        return MALFORMED_ATTRIBUTE_LIST;
+    }
+    INVALID_NETWORK_FIELD
 }
 
 fn decode_open(body: &[u8]) -> Result<Open> {
@@ -441,11 +471,25 @@ mod tests {
         // Withdrawn length and attribute length each larger than the body
         assert!(matches!(
             decode_message(&frame(2, &[0x00, 0x10, 0x00, 0x00])),
-            Err(SessionError::BadUpdate(_))
+            Err(SessionError::BadUpdate { subcode: 1, .. })
         ));
         assert!(matches!(
             decode_message(&frame(2, &[0x00, 0x00, 0x00, 0x10])),
-            Err(SessionError::BadUpdate(_))
+            Err(SessionError::BadUpdate { subcode: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn test_decode_update_bad_prefix_is_an_invalid_network_field() {
+        // Lengths are consistent; the withdrawn prefix has length 33
+        assert!(matches!(
+            decode_message(&frame(2, &[0x00, 0x05, 33, 1, 2, 3, 4, 0x00, 0x00])),
+            Err(SessionError::BadUpdate { subcode: 10, .. })
+        ));
+        // ...and here the NLRI prefix is cut short
+        assert!(matches!(
+            decode_message(&frame(2, &[0x00, 0x00, 0x00, 0x00, 24, 10, 0])),
+            Err(SessionError::BadUpdate { subcode: 10, .. })
         ));
     }
 

@@ -4,6 +4,7 @@ pub mod flowspec;
 pub mod fsm;
 pub mod session;
 pub mod update_builder;
+pub mod validate;
 
 use deku::prelude::*;
 use num_derive::{FromPrimitive, ToPrimitive};
@@ -200,6 +201,7 @@ impl std::fmt::Display for Notification {
                 6 => "Other Configuration Change",
                 7 => "Connection Collision Resolution",
                 8 => "Out of Resources",
+                9 => "Hard Reset",
                 _ => "Unknown",
             },
             ErrorCode::Unknown(_) => "Unknown",
@@ -208,7 +210,16 @@ impl std::fmt::Display for Notification {
             f,
             "{:?} (subcode {}: {})",
             self.error_code, self.error_subcode, subcode_desc
-        )
+        )?;
+        // The data says what was wrong; for a Hard Reset it is the
+        // NOTIFICATION that the reset stands for (RFC 8538 Section 6)
+        if !self.data.is_empty() {
+            write!(f, ", data")?;
+            for byte in &self.data {
+                write!(f, " {:02x}", byte)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -290,14 +301,6 @@ impl Capability {
             }
         }
     }
-
-    /// Encode as optional parameter (Type=2)
-    fn to_opt_param(&self) -> Vec<u8> {
-        let cap_bytes = self.to_bytes();
-        let mut out = vec![0x02, cap_bytes.len() as u8];
-        out.extend(cap_bytes);
-        out
-    }
 }
 
 impl Header {
@@ -378,17 +381,6 @@ pub struct OpenValidationError {
     pub description: String,
 }
 
-/// UPDATE message validation error (RFC 4271 Section 6.3)
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpdateValidationError {
-    /// Subcode for NOTIFICATION (ErrorCode::UpdateMessage)
-    pub subcode: u8,
-    /// Data to include in NOTIFICATION (often the malformed attribute)
-    pub data: Vec<u8>,
-    /// Human-readable description
-    pub description: String,
-}
-
 impl Open {
     pub fn new(my_as: u16, hold_time: u16, bgp_id: u32) -> Self {
         Self {
@@ -412,11 +404,13 @@ impl Open {
     /// Create the OPEN this speaker sends: IPv4/IPv6 FlowSpec, 4-octet AS,
     /// Route Refresh, and Graceful Restart if `options` asks for it
     pub fn build(my_as: u32, hold_time: u16, bgp_id: u32, options: &OpenOptions) -> Self {
-        let mut opt_params = vec![];
-        opt_params.extend(Capability::ipv4_flowspec().to_opt_param());
-        opt_params.extend(Capability::ipv6_flowspec().to_opt_param());
-        opt_params.extend(Capability::RouteRefresh.to_opt_param());
-        opt_params.extend(Capability::FourOctetAs { asn: my_as }.to_opt_param());
+        // All capabilities go in one Capabilities parameter (RFC 5492
+        // Section 4)
+        let mut capabilities = vec![];
+        capabilities.extend(Capability::ipv4_flowspec().to_bytes());
+        capabilities.extend(Capability::ipv6_flowspec().to_bytes());
+        capabilities.extend(Capability::RouteRefresh.to_bytes());
+        capabilities.extend(Capability::FourOctetAs { asn: my_as }.to_bytes());
 
         if let Some(restart_time) = options.graceful_restart_time {
             let mut flags = GR_FLAG_NOTIFICATION;
@@ -438,12 +432,13 @@ impl Open {
                 value.push(Safi::FlowSpec as u8);
                 value.push(family_flags);
             }
-            let mut capability = vec![CAP_GRACEFUL_RESTART, value.len() as u8];
-            capability.extend(value);
-            opt_params.push(OPT_PARAM_CAPABILITIES);
-            opt_params.push(capability.len() as u8);
-            opt_params.extend(capability);
+            capabilities.push(CAP_GRACEFUL_RESTART);
+            capabilities.push(value.len() as u8);
+            capabilities.extend(value);
         }
+
+        let mut opt_params = vec![OPT_PARAM_CAPABILITIES, capabilities.len() as u8];
+        opt_params.extend(capabilities);
 
         Self {
             version: BGP_VERSION,
@@ -514,6 +509,60 @@ impl Open {
         caps
     }
 
+    /// Check the optional parameters as RFC 4271 Section 6.2 requires: an
+    /// unrecognized parameter is "Unsupported Optional Parameters" (4), a
+    /// recognized but malformed one is unspecific (0). An unknown
+    /// capability is not an error (RFC 5492 Section 3).
+    fn check_optional_parameters(&self) -> Result<(), OpenValidationError> {
+        let error = |subcode: u8, description: String| OpenValidationError {
+            subcode,
+            data: vec![],
+            description,
+        };
+
+        let mut params = self.opt_params.as_slice();
+        while !params.is_empty() {
+            let [param_type, param_len, rest @ ..] = params else {
+                return Err(error(0, "truncated optional parameter".to_string()));
+            };
+            let Some(value) = rest.get(..*param_len as usize) else {
+                return Err(error(0, "optional parameter runs past the OPEN".to_string()));
+            };
+            params = &rest[*param_len as usize..];
+            if *param_type != OPT_PARAM_CAPABILITIES {
+                return Err(error(4, format!("unsupported optional parameter {}", param_type)));
+            }
+
+            let mut list = value;
+            while !list.is_empty() {
+                let [code, len, rest @ ..] = list else {
+                    return Err(error(0, "truncated capability".to_string()));
+                };
+                let Some(capability) = rest.get(..*len as usize) else {
+                    return Err(error(0, format!("capability {} runs past its parameter", code)));
+                };
+                list = &rest[*len as usize..];
+
+                // The capabilities this speaker interprets have fixed forms
+                let well_formed = match *code {
+                    CAP_MULTIPROTOCOL | CAP_FOUR_OCTET_AS => capability.len() == 4,
+                    CAP_ROUTE_REFRESH => capability.is_empty(),
+                    CAP_GRACEFUL_RESTART => {
+                        capability.len() >= 2 && (capability.len() - 2) % 4 == 0
+                    }
+                    _ => true,
+                };
+                if !well_formed {
+                    return Err(error(
+                        0,
+                        format!("capability {} has length {}", code, capability.len()),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The sender's AS number: from the 4-octet AS capability when present,
     /// since the fixed field can only hold AS_TRANS for large numbers
     pub fn asn(&self) -> u32 {
@@ -526,6 +575,8 @@ impl Open {
     ///
     /// Returns Ok(()) if valid, or Err with subcode and data for NOTIFICATION
     pub fn validate(&self, my_bgp_id: u32) -> Result<(), OpenValidationError> {
+        self.check_optional_parameters()?;
+
         // Check hold time: must be 0 (no keepalives) or >= 3 seconds
         // Hold time of 1 or 2 is invalid per RFC 4271
         if self.hold_time == 1 || self.hold_time == 2 {
@@ -570,63 +621,6 @@ impl Open {
         }
 
         Ok(())
-    }
-}
-
-impl Update {
-    /// Parse path attributes from raw bytes
-    pub fn parse_attributes(&self) -> Result<Vec<attributes::PathAttribute>, DekuError> {
-        attributes::parse_path_attributes(&self.path_attributes)
-    }
-
-    /// Validate UPDATE message per RFC 4271 Section 6.3
-    ///
-    /// Returns Ok(parsed_attributes) if valid, or Err with subcode and data for NOTIFICATION
-    pub fn validate(&self) -> Result<Vec<attributes::PathAttribute>, UpdateValidationError> {
-        // Try to parse attributes - if this fails, it's a malformed attribute list
-        let attrs = self.parse_attributes().map_err(|e| UpdateValidationError {
-            subcode: 1, // Malformed Attribute List
-            data: vec![],
-            description: format!("Malformed attribute list: {}", e),
-        })?;
-
-        // Validate ORIGIN attribute if present (must be 0=IGP, 1=EGP, or 2=INCOMPLETE)
-        for attr in &attrs {
-            if let attributes::PathAttribute::Origin(origin) = attr {
-                if *origin > 2 {
-                    return Err(UpdateValidationError {
-                        subcode: 6, // Invalid ORIGIN Attribute
-                        data: vec![*origin],
-                        description: format!(
-                            "Invalid ORIGIN attribute: {} (must be 0, 1, or 2)",
-                            origin
-                        ),
-                    });
-                }
-            }
-        }
-
-        // FlowSpec NLRI must be well-formed (RFC 8955 Section 4.2, RFC 8956 Section 3)
-        for attr in &attrs {
-            let parsed = match attr {
-                attributes::PathAttribute::MpReachNlri(mp) if mp.is_flowspec() => {
-                    mp.parse_flowspec()
-                }
-                attributes::PathAttribute::MpUnreachNlri(mp) if mp.is_flowspec() => {
-                    mp.parse_flowspec()
-                }
-                _ => continue,
-            };
-            if let Err(e) = parsed {
-                return Err(UpdateValidationError {
-                    subcode: 9, // Optional Attribute Error
-                    data: vec![],
-                    description: format!("Malformed FlowSpec NLRI: {}", e),
-                });
-            }
-        }
-
-        Ok(attrs)
     }
 }
 
@@ -751,6 +745,32 @@ mod tests {
     }
 
     #[test]
+    fn test_open_optional_parameter_checks() {
+        let with_params = |params: &[u8]| {
+            let mut open = Open::new(65002, 90, 0x0A000002);
+            open.opt_params = params.to_vec();
+            open.validate(0x0A000001).map_err(|e| e.subcode)
+        };
+        // What we send ourselves is valid, in one Capabilities parameter
+        let ours = Open::build(65002, 90, 0x0A000002, &OpenOptions { graceful_restart_time: Some(120), restarted: true });
+        assert!(ours.validate(0x0A000001).is_ok());
+        assert_eq!(ours.opt_params[0], 2);
+        assert_eq!(ours.opt_params[1] as usize, ours.opt_params.len() - 2);
+
+        // An unknown capability is fine; an unknown parameter is not
+        assert_eq!(with_params(&[2, 4, 200, 2, 1, 2]), Ok(()));
+        assert_eq!(with_params(&[9, 1, 0]), Err(4));
+        // Malformed: a parameter or capability that overruns, and known
+        // capabilities with the wrong length
+        assert_eq!(with_params(&[2, 9, 1, 4, 0, 1]), Err(0));
+        assert_eq!(with_params(&[2, 4, 1, 9, 0, 1]), Err(0));
+        assert_eq!(with_params(&[2]), Err(0));
+        assert_eq!(with_params(&[2, 5, 65, 3, 0, 0, 1]), Err(0));
+        assert_eq!(with_params(&[2, 3, 2, 1, 0]), Err(0));
+        assert_eq!(with_params(&[2, 5, 64, 3, 0, 120, 0]), Err(0));
+    }
+
+    #[test]
     fn test_open_four_octet_as() {
         let open = Open::with_flowspec(4_200_000_001, 180, 0x0A000001);
         assert_eq!(open.my_as, AS_TRANS);
@@ -792,48 +812,6 @@ mod tests {
     #[test]
     fn test_prefix_truncated() {
         assert!(Prefix::from_bytes((&[24, 0xC0, 0xA8], 0)).is_err());
-    }
-
-    #[test]
-    fn test_update_large_unicast_withdraw_is_valid() {
-        // 30 withdrawn /24s and no attributes is a legitimate UPDATE
-        let mut body = vec![0x00, 120];
-        for _ in 0..30 {
-            body.extend_from_slice(&[24, 10, 0, 0]);
-        }
-        body.extend_from_slice(&[0x00, 0x00]);
-        let (_, update) = Update::from_bytes((&body, 0)).unwrap();
-        assert_eq!(update.withdrawn_routes.len(), 30);
-        assert!(update.validate().is_ok());
-    }
-
-    #[test]
-    fn test_update_validation_malformed_flowspec() {
-        // MP_REACH_NLRI IPv4 FlowSpec whose NLRI claims 9 bytes but carries 3
-        let update = Update {
-            withdrawn_len: 0,
-            withdrawn_routes: vec![],
-            path_attr_len: 12,
-            path_attributes: vec![
-                0x80, 0x0E, 0x09, 0x00, 0x01, 0x85, 0x00, 0x00, 0x09, 0x05, 0x81, 0x50,
-            ],
-            nlri: vec![],
-        };
-        let err = update.validate().unwrap_err();
-        assert_eq!(err.subcode, 9);
-    }
-
-    #[test]
-    fn test_update_validation_attr_length_overrun() {
-        // ORIGIN claims 5 bytes but only 1 follows (used to panic)
-        let update = Update {
-            withdrawn_len: 0,
-            withdrawn_routes: vec![],
-            path_attr_len: 4,
-            path_attributes: vec![0x40, 0x01, 0x05, 0x00],
-            nlri: vec![],
-        };
-        assert_eq!(update.validate().unwrap_err().subcode, 1);
     }
 
     #[test]
@@ -893,58 +871,4 @@ mod tests {
         assert_eq!(err.subcode, 3); // Bad BGP Identifier
     }
 
-    #[test]
-    fn test_update_validation_valid() {
-        // Valid UPDATE with ORIGIN=0 (IGP)
-        let update = Update {
-            withdrawn_len: 0,
-            withdrawn_routes: vec![],
-            path_attr_len: 4,
-            path_attributes: vec![0x40, 0x01, 0x01, 0x00], // ORIGIN=IGP
-            nlri: vec![],
-        };
-        assert!(update.validate().is_ok());
-    }
-
-    #[test]
-    fn test_update_validation_invalid_origin() {
-        // Invalid UPDATE with ORIGIN=5 (invalid)
-        let update = Update {
-            withdrawn_len: 0,
-            withdrawn_routes: vec![],
-            path_attr_len: 4,
-            path_attributes: vec![0x40, 0x01, 0x01, 0x05], // ORIGIN=5 (invalid)
-            nlri: vec![],
-        };
-        let err = update.validate().unwrap_err();
-        assert_eq!(err.subcode, 6); // Invalid ORIGIN Attribute
-        assert_eq!(err.data, vec![5]); // Contains the invalid value
-    }
-
-    #[test]
-    fn test_update_validation_empty() {
-        // Empty UPDATE (valid - used for keepalive-like behavior)
-        let update = Update {
-            withdrawn_len: 0,
-            withdrawn_routes: vec![],
-            path_attr_len: 0,
-            path_attributes: vec![],
-            nlri: vec![],
-        };
-        assert!(update.validate().is_ok());
-    }
-
-    #[test]
-    fn test_update_validation_malformed() {
-        // Malformed attributes (truncated)
-        let update = Update {
-            withdrawn_len: 0,
-            withdrawn_routes: vec![],
-            path_attr_len: 10,
-            path_attributes: vec![0x40, 0x01], // Truncated - missing length and value
-            nlri: vec![],
-        };
-        let err = update.validate().unwrap_err();
-        assert_eq!(err.subcode, 1); // Malformed Attribute List
-    }
 }

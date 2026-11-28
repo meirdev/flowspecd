@@ -94,18 +94,20 @@ impl UpdateBuilder {
         // Build path attributes
         let mut path_attrs = Vec::new();
 
-        // For announcements, we need: ORIGIN, AS_PATH, LOCAL_PREF (iBGP only),
-        // MP_REACH_NLRI, EXTENDED_COMMUNITIES
+        // For announcements: MP_REACH_NLRI, ORIGIN, AS_PATH, LOCAL_PREF (iBGP
+        // only), EXTENDED_COMMUNITIES. MP_REACH_NLRI goes first so that a
+        // receiver that finds a later attribute malformed already knows
+        // which routes the UPDATE is about (RFC 7606 Section 5.1).
         if !self.announces.is_empty() {
+            let nlris: Vec<&FlowSpecNlri> = self.announces.iter().map(|(n, _)| n).collect();
+            path_attrs.extend(build_mp_reach_nlri(&nlris));
+
             path_attrs.extend(build_origin_attr());
             path_attrs.extend(build_as_path_attrs(&self.context));
             if !self.context.ebgp {
                 // LOCAL_PREF must not be sent to an external peer
                 path_attrs.extend(build_local_pref_attr());
             }
-
-            let nlris: Vec<&FlowSpecNlri> = self.announces.iter().map(|(n, _)| n).collect();
-            path_attrs.extend(build_mp_reach_nlri(&nlris));
 
             let actions: Vec<&TrafficAction> = self.announces.iter().map(|(_, a)| a).collect();
             path_attrs.extend(build_extended_communities(&actions));
@@ -597,6 +599,18 @@ mod tests {
         let attr_len = u16::from_be_bytes([body[2], body[3]]) as usize;
         assert_eq!(body.len(), 4 + attr_len);
         crate::bgp::attributes::parse_path_attributes(&body[4..]).unwrap()
+    }
+
+    #[test]
+    fn test_mp_reach_nlri_is_the_first_attribute() {
+        use crate::bgp::attributes::PathAttribute;
+        for context in [
+            PathContext::default(),
+            PathContext { local_as: 4_200_000_001, ebgp: true, peer_four_octet_as: false },
+        ] {
+            let attrs = announce_attrs(context);
+            assert!(matches!(attrs[0], PathAttribute::MpReachNlri(_)));
+        }
     }
 
     #[test]

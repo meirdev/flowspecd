@@ -13,6 +13,7 @@ use super::flowspec::{FlowSpecNlri, TrafficAction};
 use super::session::{Message, Session, SessionError};
 use super::update_builder::{PathContext, UpdateBuilder};
 use super::update_builder::end_of_rib;
+use super::validate::{check_attributes, AttrCheck, AttrContext};
 use super::{
     Afi, ErrorCode, Notification, Open, OpenOptions, PeerCapabilities, Safi, Update,
     BGP_HEADER_LEN, BGP_MAX_MESSAGE_LEN, CEASE_HARD_RESET,
@@ -402,6 +403,9 @@ pub struct Fsm {
 
     /// When to return [`FsmAction::Wakeup`] to the caller
     wakeup: Option<tokio::time::Instant>,
+
+    /// Address of the peer of the current or last connection
+    peer_ip: Option<std::net::IpAddr>,
 }
 
 impl Fsm {
@@ -425,6 +429,7 @@ impl Fsm {
             session_down: None,
             pending_stream: None,
             wakeup: None,
+            peer_ip: None,
         }
     }
 
@@ -438,6 +443,17 @@ impl Fsm {
         self.shutdown_requested
     }
 
+    /// What the validation of received path attributes needs to know
+    /// about the current session
+    pub fn attr_context(&self) -> Option<AttrContext> {
+        let peer = self.peer_open.as_ref()?;
+        Some(AttrContext {
+            local_as: self.config.my_as,
+            peer_as: peer.asn(),
+            four_octet_as: peer.capabilities().four_octet_as.is_some(),
+        })
+    }
+
     /// How the last established session ended. Returns it once.
     pub fn take_session_down(&mut self) -> Option<SessionDown> {
         self.session_down.take()
@@ -447,6 +463,18 @@ impl Fsm {
     /// session, so there is no reason to wait before starting it
     pub fn has_pending_connection(&self) -> bool {
         self.pending_stream.is_some()
+    }
+
+    /// After a failed write: a NOTIFICATION the peer sent before closing,
+    /// if one can still be read. A peer that reports an error and closes
+    /// makes our next write fail, and the write may be noticed first.
+    pub async fn pending_notification(&mut self) -> Option<Notification> {
+        let session = self.session.as_mut()?;
+        let read = tokio::time::timeout(Duration::from_millis(100), session.read_message());
+        match read.await {
+            Ok(Ok(Message::Notification(notification))) => Some(notification),
+            _ => None,
+        }
     }
 
     /// Have [`Fsm::run_once`] return [`FsmAction::Wakeup`] at `deadline`.
@@ -1234,10 +1262,15 @@ impl Fsm {
                             // new connection has restarted without the old
                             // one being torn down: the old one is dead, and
                             // the new one is used (RFC 4724 Section 4.2)
+                            // Only from the same address, and only if the
+                            // peer listed at least one family (Section 5).
                             let peer_does_gr = self.state == FsmState::Established
                                 && self.config.graceful_restart_time.is_some()
+                                && self.peer_ip == Some(peer_addr.ip())
                                 && self.peer_open.as_ref().is_some_and(|open| {
-                                    open.capabilities().graceful_restart.is_some()
+                                    open.capabilities()
+                                        .graceful_restart
+                                        .is_some_and(|gr| !gr.families.is_empty())
                                 });
                             if peer_does_gr {
                                 info!(
@@ -1252,6 +1285,7 @@ impl Fsm {
                         }
                         Ok((stream, peer_addr)) => {
                             info!("Accepted connection from {}", peer_addr);
+                            self.peer_ip = Some(peer_addr.ip());
                             let session = Session::new(
                                 stream,
                                 self.config.my_as,
@@ -1262,8 +1296,11 @@ impl Fsm {
                             return Ok(FsmEvent::TcpConnectionConfirmed);
                         }
                         Err(e) => {
+                            // A failed accept says nothing about a session
+                            // that is running. Back off so a persistent
+                            // error (out of descriptors) does not spin.
                             warn!("Accept failed: {}", e);
-                            return Ok(FsmEvent::TcpConnectionFails);
+                            tokio::time::sleep(Duration::from_millis(200)).await;
                         }
                     }
                 }
@@ -1323,12 +1360,16 @@ impl Fsm {
                         }
                         Ok(Message::Update(update)) => {
                             // Validate UPDATE message per RFC 4271 Section 6.3
-                            if let Err(e) = update.validate() {
-                                warn!("UPDATE validation failed: {}", e.description);
-                                return Ok(FsmEvent::UpdateMsgErr {
-                                    subcode: e.subcode,
-                                    data: e.data,
-                                });
+                            // Errors that cost the session are found here;
+                            // the milder ones are the caller's to act on
+                            // when it processes the UPDATE
+                            if let Some(ctx) = self.attr_context() {
+                                if let AttrCheck::Reset { subcode, data, reason } =
+                                    check_attributes(&update.path_attributes, &ctx)
+                                {
+                                    warn!("UPDATE validation failed: {}", reason);
+                                    return Ok(FsmEvent::UpdateMsgErr { subcode, data });
+                                }
                             }
                             return Ok(FsmEvent::UpdateMsg(update));
                         }
@@ -1367,10 +1408,10 @@ impl Fsm {
                             warn!("Malformed OPEN: {}", reason);
                             return Ok(FsmEvent::BgpOpenMsgErr { subcode, data });
                         }
-                        Err(SessionError::BadUpdate(reason)) => {
+                        Err(SessionError::BadUpdate { subcode, reason }) => {
                             warn!("Malformed UPDATE: {}", reason);
                             return Ok(FsmEvent::UpdateMsgErr {
-                                subcode: 1, // Malformed Attribute List
+                                subcode,
                                 data: vec![],
                             });
                         }
@@ -1481,9 +1522,13 @@ impl Fsm {
                         "Sending NOTIFICATION {:?} subcode {}",
                         error_code, subcode
                     );
-                    session.send_notification(error_code, subcode, data).await?;
+                    // The session is over whether or not this gets out
+                    let sent = session.send_notification(error_code, subcode, data).await;
+                    self.release_resources();
+                    sent?;
+                } else {
+                    self.release_resources();
                 }
-                self.release_resources();
                 Ok(None)
             }
 

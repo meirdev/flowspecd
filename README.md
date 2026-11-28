@@ -58,7 +58,7 @@ flowspecd --connect 10.0.0.2:179 --my-as 65001 --pipe /tmp/flowspec.pipe
 
 Without it there is a gap in filtering from the moment a session drops until the peer is back and has announced its rules again. With Graceful Restart (RFC 4724, RFC 8538), on by default, the rules stay installed across the outage:
 
-1. The session ends. If the peer advertised Graceful Restart, its rules are kept and marked stale. A stale rule filters exactly like any other.
+1. The session ends. If the peer advertised Graceful Restart for a FlowSpec family, its rules of that family are kept and marked stale; rules of a family it did not list are removed. A stale rule filters exactly like any other.
 2. The peer has its advertised Restart Time to come back, and never longer than `--stale-time`. If it does not, the stale rules are removed.
 3. When the peer is back, each rule it announces again is confirmed. When it signals the end of its initial update (End-of-RIB), the rules it did not announce again are removed.
 
@@ -69,7 +69,15 @@ Which ways of ending a session keep the rules:
 | Connection lost, or the peer opens a new connection | yes |
 | Hold timer expired, or a NOTIFICATION either way | only if both sides set the N bit (RFC 8538); this daemon always sets it |
 | The peer sends a Hard Reset (Cease, subcode 9) | no |
-| This daemon is stopped (`shutdown`, SIGINT, SIGTERM) | no; it sends a Hard Reset |
+| This daemon is stopped (`shutdown`, SIGINT, SIGTERM) | no; it sends a Hard Reset if the peer set the N bit, otherwise Cease / Administrative Shutdown |
+
+Three details of the retention:
+
+- A reconnect attempt that fails before the session is up does not affect the retained rules; they stay until their timer runs out.
+- The stale time counts from the first loss. A peer that keeps flapping without confirming its rules does not extend it.
+- If the session is lost a second time before the peer finished confirming, rules that were still stale are removed, unless both sides set the N bit (RFC 4724 Section 4.2, RFC 8538 Section 4.1).
+
+A new connection replaces an established session only if it comes from the same address and the peer listed at least one family in its Graceful Restart capability.
 
 Two conditions are the peer's to meet. It must advertise Graceful Restart for the FlowSpec families, and when it reconnects its OPEN must set the forwarding-state bit for them; without that bit the RFC requires the stale rules to be removed at once, before the peer announces them again.
 
@@ -166,11 +174,41 @@ The daemon owns the table `inet flowspec` and recreates it on startup. Do not pu
 nft list table inet flowspec
 ```
 
+## RFC conformance
+
+What is implemented follows the RFCs listed at the top; received UPDATEs are validated per RFC 4271 Section 6.3 with the error handling of RFC 7606 (a malformed UPDATE costs its own rules, not the session, wherever the RFC allows). The following is **not** implemented or deviates, by design or for now:
+
+**FlowSpec (RFC 8955, RFC 8956)**
+
+- **Validation procedure (Section 6).** Rules are not checked against unicast routing, because the daemon carries no unicast routes. The only origin check is that an eBGP peer's AS is the left-most in AS_PATH. Peer with a router or controller you trust.
+- **Traffic-action bits (Section 7.3).** Evaluation always stops at the first matching rule; the T bit ("continue with the following rules") is not honoured, and the S bit (sampling) is ignored.
+- **Redirect actions** (rt-redirect, including the IPv6 form) cannot be enforced. A rule carrying one is not installed, even if it has other actions.
+- **Conflicting actions (Section 7.7).** A byte rate and a packet rate on the same rule are refused unless one of them is zero or infinite. If an action is given twice, the first one counts.
+- **FlowSpec VPN** (SAFI 134) is not supported.
+- **Packet logging** of filtered traffic (Section 9) is not provided; there are per-rule counters.
+
+**BGP (RFC 4271, RFC 5492, RFC 6793)**
+
+- **One peer, one role.** A run either listens or connects, never both, so there is no connection collision handling. In listen mode the first host to connect becomes the peer; use `--peer-as` and restrict access to the port.
+- **Timers.** No jitter is applied, and timers are not serviced while a connect or a write is blocked.
+- **Capability fallback (RFC 5492 Section 3).** If the peer rejects the capabilities, the daemon does not retry without them; it keeps reconnecting with the same OPEN.
+- **AS4_PATH from an old (2-octet) peer** is not merged into AS_PATH, so loop detection there sees only the 2-octet path.
+
+**Graceful Restart (RFC 4724, RFC 8538)**
+
+- The daemon keeps nothing across a restart of its own process: it starts with an empty ruleset and reports its state as not preserved.
+- `--graceful-restart-time 0` removes the capability altogether; there is no helper-only mode.
+- `--stale-time` also caps the peer's Restart Time.
+- Enhanced Route Refresh (RFC 7313) and Long-Lived Graceful Restart (RFC 9494) are not implemented.
+
 ## Testing
 
 ```bash
 make test       # unit tests, no privileges needed
 make test-xdp   # XDP program tests, needs root
+make test-e2e   # against real BGP implementations, no privileges needed
 ```
+
+`make test-e2e` runs the daemon on loopback against [GoBGP](https://github.com/osrg/gobgp) and [ExaBGP](https://github.com/Exa-Networks/exabgp) and checks what each side ends up with: the rules the daemon would install for what the peer announces, and what the peer learns from the daemon. It covers IPv4 and IPv6 rules, withdrawals, ordering, iBGP and eBGP with 2- and 4-octet AS numbers, Route Refresh, and Graceful Restart across a killed and restarted peer. A third part uses a scripted peer for what real implementations do not produce: malformed messages and the corner cases of Graceful Restart. The tests need `gobgpd`, `gobgp` and `exabgp` (version 5) on `PATH`, or `GOBGP_DIR` and `EXABGP_BIN` pointing at them; tests for a missing one are skipped.
 
 `make test-xdp` loads the XDP program and runs it in the kernel on crafted packets with `BPF_PROG_TEST_RUN`; no network interface is involved. It checks every match field, the actions and the counters, and compares the kernel's verdict with an independent reference matcher on 24,000 random rule and packet combinations. It also prints the per-packet cost of scanning 0 to 512 rules.

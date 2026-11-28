@@ -347,6 +347,7 @@ struct pkt {
 	__u8 proto; // IPv4 protocol / IPv6 upper-layer protocol
 	__u8 dscp;
 	__u8 frag; // FS_FRAG_* bits this packet has
+	__u8 has_proto; // proto is known (the IPv6 header chain was walked)
 	__u8 has_ports;
 	__u8 has_tcp;
 	__u8 has_icmp;
@@ -420,7 +421,8 @@ static __always_inline int rule_matches(const struct fs_rule *r,
 		return 0;
 	if (r->has_src && !addr_matches(p->src, r->src, r->src_mask))
 		return 0;
-	if (r->n_proto && !in_ranges(r->proto, r->n_proto, p->proto))
+	if (r->n_proto &&
+	    (!p->has_proto || !in_ranges(r->proto, r->n_proto, p->proto)))
 		return 0;
 
 	// Port components never match a packet without TCP/UDP ports: another
@@ -638,6 +640,7 @@ int flowspec(struct xdp_md *ctx)
 		p->src[0] = ip->saddr;
 		p->dst[0] = ip->daddr;
 		p->proto = ip->protocol;
+		p->has_proto = 1;
 		p->len = ntohs(ip->tot_len);
 		p->dscp = ip->tos >> 2;
 		p->frag = frag_bits(frag_off & 0x1fff, frag_off & 0x2000);
@@ -664,18 +667,28 @@ int flowspec(struct xdp_md *ctx)
 		// Walk extension headers to the upper-layer protocol
 		// (RFC 8956 Section 3.3). Fragment state comes from the fragment
 		// header, if there is one.
+		//
+		// If the walk cannot be completed (a header runs past the
+		// packet or past what we are willing to follow, or there are
+		// more headers than the loop allows) the upper-layer protocol
+		// and everything behind it are unknown. The packet is still
+		// judged: rules on addresses, length, DSCP or flow label apply,
+		// and components that need the unknown fields do not match.
+		// Passing such a packet unjudged would let an attacker skip
+		// every rule by adding a large extension header.
 		__u8 next = ip6->nexthdr;
 		__u16 frag_offset = 0;
+		int walked = 0;
 		l4_off = l3_off + sizeof(*ip6);
 
 		for (int i = 0; i < 6; i++) {
 			if (l4_off > FS_MAX_HDR_OFFSET)
-				return XDP_PASS;
+				break;
 
 			if (next == NEXTHDR_FRAGMENT) {
 				struct frag_hdr *fh = data + l4_off;
 				if ((void *)(fh + 1) > data_end)
-					return XDP_PASS;
+					break;
 				__u16 fo = ntohs(fh->frag_off);
 				frag_offset = fo >> 3;
 				p->frag = frag_bits(frag_offset, fo & 1);
@@ -683,13 +696,15 @@ int flowspec(struct xdp_md *ctx)
 				l4_off += sizeof(*fh);
 				// Later fragments do not carry the headers that
 				// would follow
-				if (frag_offset)
+				if (frag_offset) {
+					walked = 1;
 					break;
+				}
 			} else if (next == NEXTHDR_HOP || next == NEXTHDR_ROUTING ||
 				   next == NEXTHDR_DEST || next == NEXTHDR_AUTH) {
 				struct ipv6_opt_hdr *oh = data + l4_off;
 				if ((void *)(oh + 1) > data_end)
-					return XDP_PASS;
+					break;
 				// AH counts 4-octet units, the others 8-octet
 				__u32 hdr_len = next == NEXTHDR_AUTH ?
 							(oh->hdrlen + 2) * 4 :
@@ -697,17 +712,29 @@ int flowspec(struct xdp_md *ctx)
 				next = oh->nexthdr;
 				l4_off += hdr_len;
 			} else {
+				walked = 1;
 				break;
 			}
 		}
-		p->proto = next;
+		// The loop may also end with the last header consumed and an
+		// upper-layer protocol in hand
+		if (!walked && l4_off <= FS_MAX_HDR_OFFSET &&
+		    next != NEXTHDR_FRAGMENT && next != NEXTHDR_HOP &&
+		    next != NEXTHDR_ROUTING && next != NEXTHDR_DEST &&
+		    next != NEXTHDR_AUTH)
+			walked = 1;
+		if (walked) {
+			p->proto = next;
+			p->has_proto = 1;
+		}
 	} else {
 		return XDP_PASS;
 	}
 
 	// Transport fields exist only in an unfragmented packet or a first
 	// fragment, and only if the header is really there
-	if (!(p->frag & FS_FRAG_ISF) && l4_off <= FS_MAX_HDR_OFFSET) {
+	if (p->has_proto && !(p->frag & FS_FRAG_ISF) &&
+	    l4_off <= FS_MAX_HDR_OFFSET) {
 		if (p->proto == IPPROTO_TCP || p->proto == IPPROTO_UDP) {
 			struct l4ports *ports = data + l4_off;
 			if ((void *)(ports + 1) <= data_end) {
