@@ -67,6 +67,9 @@ pub struct BitmaskOp {
 trait Operator: Sized + for<'a> DekuReader<'a, ()> {
     fn end(&self) -> bool;
     fn value_len(&self) -> usize;
+    /// Reserved bits "MUST be ignored during decoding" (RFC 8955 Section
+    /// 4.2.1): clear them so they are not part of a rule's identity
+    fn clear_reserved(&mut self);
 }
 
 impl Operator for NumericOp {
@@ -76,6 +79,9 @@ impl Operator for NumericOp {
     fn value_len(&self) -> usize {
         1 << self.len
     }
+    fn clear_reserved(&mut self) {
+        self.reserved = false;
+    }
 }
 
 impl Operator for BitmaskOp {
@@ -84,6 +90,9 @@ impl Operator for BitmaskOp {
     }
     fn value_len(&self) -> usize {
         1 << self.len
+    }
+    fn clear_reserved(&mut self) {
+        self.reserved = 0;
     }
 }
 
@@ -191,9 +200,33 @@ where
     R: std::io::Read + std::io::Seek,
     Op: Operator,
 {
+    parse_matches_up_to(reader, 8)
+}
+
+/// Like [`parse_matches`], for components whose values MUST NOT be wider
+/// than `max_value_len` octets; a wider one makes the NLRI malformed
+fn parse_matches_up_to<R, Op>(
+    reader: &mut deku::reader::Reader<R>,
+    max_value_len: usize,
+) -> Result<Vec<Match<Op>>, DekuError>
+where
+    R: std::io::Read + std::io::Seek,
+    Op: Operator,
+{
     let mut matches = Vec::new();
     loop {
-        let op = Op::from_reader_with_ctx(reader, ())?;
+        let mut op = Op::from_reader_with_ctx(reader, ())?;
+        op.clear_reserved();
+        if op.value_len() > max_value_len {
+            return Err(DekuError::Parse(
+                format!(
+                    "FlowSpec NLRI: {}-octet value where at most {} allowed",
+                    op.value_len(),
+                    max_value_len
+                )
+                .into(),
+            ));
+        }
         let value = match op.value_len() {
             1 => u8::from_reader_with_ctx(reader, ())? as u64,
             2 => u16::from_reader_with_ctx(reader, deku::ctx::Endian::Big)? as u64,
@@ -236,10 +269,12 @@ fn parse_component<R: std::io::Read + std::io::Seek>(
         (ComponentType::SourcePort, _) => Component::SourcePort(parse_matches(reader)?),
         (ComponentType::IcmpType, _) => Component::IcmpType(parse_matches(reader)?),
         (ComponentType::IcmpCode, _) => Component::IcmpCode(parse_matches(reader)?),
-        (ComponentType::TcpFlags, _) => Component::TcpFlags(parse_matches(reader)?),
+        // "MUST be encoded as 1- or 2-octet bitmask" (Section 4.2.2.9)
+        (ComponentType::TcpFlags, _) => Component::TcpFlags(parse_matches_up_to(reader, 2)?),
         (ComponentType::PacketLength, _) => Component::PacketLength(parse_matches(reader)?),
-        (ComponentType::Dscp, _) => Component::Dscp(parse_matches(reader)?),
-        (ComponentType::Fragment, _) => Component::Fragment(parse_matches(reader)?),
+        // "MUST be encoded as single octet" (Sections 4.2.2.11, 4.2.2.12)
+        (ComponentType::Dscp, _) => Component::Dscp(parse_matches_up_to(reader, 1)?),
+        (ComponentType::Fragment, _) => Component::Fragment(parse_matches_up_to(reader, 1)?),
         (ComponentType::FlowLabel, Afi::Ipv6) => Component::FlowLabel(parse_matches(reader)?),
         (ComponentType::FlowLabel, Afi::Ipv4) => {
             return Err(DekuError::Parse(
@@ -307,6 +342,7 @@ impl FlowSpecNlri {
     /// Parse one length-prefixed FlowSpec NLRI from the front of `data`.
     ///
     /// Returns the NLRI and the number of bytes it occupied.
+    #[cfg(test)]
     pub fn parse(data: &[u8], afi: Afi) -> Result<(Self, usize), DekuError> {
         let (body, end) = Self::envelope(data)?;
         Ok((Self::parse_components(body, afi)?, end))
@@ -466,7 +502,9 @@ pub enum TrafficAction {
         #[deku(bits = "1")]
         sample: bool,
         #[deku(bits = "1")]
-        terminal: bool,
+        /// T bit (bit 47). Set means evaluation CONTINUES with the following
+        /// rules; clear means it stops here (RFC 8955 Section 7.3)
+        non_terminal: bool,
     },
     #[deku(id = 0x8008)]
     RedirectAs2 {
@@ -654,6 +692,33 @@ mod tests {
 
         // A length prefix that overruns the data cannot be skipped
         assert!(FlowSpecNlri::parse_list(&[0x03, 0x05, 0x81, 0x50, 0x09, 0x05], Afi::Ipv4).is_err());
+    }
+
+    #[test]
+    fn test_value_length_rules() {
+        // TCP flags: 1 or 2 octets, not 4
+        assert!(parse4(&[0x03, 0x09, 0x81, 0x02]).is_ok());
+        assert!(parse4(&[0x04, 0x09, 0x91, 0x00, 0x02]).is_ok());
+        assert!(parse4(&[0x06, 0x09, 0xa1, 0x00, 0x00, 0x00, 0x02]).is_err());
+        // DSCP and fragment: 1 octet only
+        assert!(parse4(&[0x03, 0x0b, 0x81, 0x2e]).is_ok());
+        assert!(parse4(&[0x04, 0x0b, 0x91, 0x00, 0x2e]).is_err());
+        assert!(parse4(&[0x03, 0x0c, 0x81, 0x02]).is_ok());
+        assert!(parse4(&[0x04, 0x0c, 0x91, 0x00, 0x02]).is_err());
+        // Ports may be wider than recommended; that is not malformed
+        assert!(parse4(&[0x06, 0x05, 0xa1, 0x00, 0x00, 0x00, 0x50]).is_ok());
+    }
+
+    #[test]
+    fn test_reserved_operator_bits_are_ignored() {
+        // The same rule with and without reserved bits set in the operator
+        let plain = parse4(&[0x03, 0x05, 0x81, 0x50]).unwrap().0;
+        let numeric_reserved = parse4(&[0x03, 0x05, 0x89, 0x50]).unwrap().0;
+        assert_eq!(plain, numeric_reserved);
+
+        let flags = parse4(&[0x03, 0x09, 0x81, 0x02]).unwrap().0;
+        let bitmask_reserved = parse4(&[0x03, 0x09, 0x8d, 0x02]).unwrap().0;
+        assert_eq!(flags, bitmask_reserved);
     }
 
     #[test]

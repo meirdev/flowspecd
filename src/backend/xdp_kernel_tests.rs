@@ -298,9 +298,23 @@ fn reference_matches(m: &FlowMatch, p: &Pkt) -> bool {
         Some(set) => set.contains(value),
     };
 
-    let has_ports = p.has_l4() && (p.proto == TCP || p.proto == UDP);
-    let has_tcp = p.has_l4() && p.proto == TCP;
-    let has_icmp = p.has_l4() && p.is_icmp();
+    // An IPv6 header chain longer than the program follows (six headers)
+    // leaves the upper-layer protocol, and so everything behind it, unknown.
+    // Components that need those fields then cannot match; the others can.
+    let fragment_header = p.v6 && p.frag != Frag::Whole;
+    let proto_known = !p.v6 || p.ext_headers + fragment_header as usize <= 6;
+    // The fragment header comes last in the chain; it is only seen if it
+    // is among the six
+    let fragment_seen = !p.v6 || p.ext_headers < 6;
+
+    let has_l4 = proto_known && p.has_l4();
+    let has_ports = has_l4 && (p.proto == TCP || p.proto == UDP);
+    let has_tcp = has_l4 && p.proto == TCP;
+    let has_icmp = has_l4 && p.is_icmp();
+    let proto_ok = match &m.protocol {
+        None => true,
+        Some(set) => proto_known && set.contains(p.proto as u32),
+    };
 
     // Port components never match without TCP/UDP ports
     let port_ok = |set: &Option<RangeSet>, value: u16| match set {
@@ -321,6 +335,7 @@ fn reference_matches(m: &FlowMatch, p: &Pkt) -> bool {
     };
 
     let mut frag_bits = match p.frag {
+        _ if !fragment_seen => 0,
         Frag::Whole => 0,
         Frag::First => FRAG_FIRST_FRAGMENT,
         Frag::Middle => FRAG_IS_FRAGMENT,
@@ -336,7 +351,7 @@ fn reference_matches(m: &FlowMatch, p: &Pkt) -> bool {
 
     addr_ok(&m.dst, &p.dst)
         && addr_ok(&m.src, &p.src)
-        && in_set(&m.protocol, p.proto as u32)
+        && proto_ok
         && any_port_ok
         && port_ok(&m.dst_port, p.dport)
         && port_ok(&m.src_port, p.sport)
@@ -349,12 +364,19 @@ fn reference_matches(m: &FlowMatch, p: &Pkt) -> bool {
         && frag_ok
 }
 
-/// Verdict of an ordered ruleset: the first matching rule decides
+/// Verdict of an ordered ruleset. A matching rule decides, unless it has
+/// the T bit and does not drop: then the rules after it are tried too
+/// (RFC 8955 Section 7.3).
 fn reference_verdict(rules: &[Rule], p: &Pkt) -> u32 {
-    match rules.iter().find(|r| reference_matches(&r.matches, p)) {
-        Some(rule) if rule.action.verdict == Verdict::Drop => XDP_DROP,
-        _ => XDP_PASS,
+    for rule in rules.iter().filter(|r| reference_matches(&r.matches, p)) {
+        if rule.action.verdict == Verdict::Drop {
+            return XDP_DROP;
+        }
+        if !rule.action.continues {
+            break;
+        }
     }
+    XDP_PASS
 }
 
 // --- harness ------------------------------------------------------------------
@@ -364,10 +386,10 @@ fn reference_verdict(rules: &[Rule], p: &Pkt) -> u32 {
 fn try_rule(text: &str) -> Result<Rule, String> {
     let command =
         parse_command(&format!("announce flowspec {}", text)).map_err(|e| e.to_string())?;
-    let communities = match &command.action {
-        Some(action) => action.to_bytes().map_err(|e| e.to_string())?,
-        None => Vec::new(),
-    };
+    let mut communities = Vec::new();
+    for action in &command.actions {
+        communities.extend(action.to_bytes().map_err(|e| e.to_string())?);
+    }
     Rule::compile(&command.flowspec, &communities).map_err(|e| e.to_string())
 }
 
@@ -865,6 +887,56 @@ fn framing_variants_are_parsed() {
     }
 }
 
+/// A packet whose IPv6 header chain cannot be followed to the end must
+/// still be judged by what is known about it, not let through unjudged.
+#[test]
+#[ignore = "needs root: run with `make test-xdp`"]
+fn unwalkable_ipv6_header_chain_is_still_filtered() {
+    let mut h = Harness::new();
+    let long_chain = || tcp6().with(|k| k.ext_headers = 8);
+
+    // Address, length, DSCP and flow label do not depend on the chain
+    h.check(
+        "destination 2001:db8:2::/48 then discard",
+        &[(long_chain(), XDP_DROP), (tcp6().with(|k| k.ext_headers = 6), XDP_DROP)],
+    );
+    h.check(
+        "destination ::/0 flow-label =7 then discard",
+        &[(long_chain().with(|k| k.flow = 7), XDP_DROP), (long_chain(), XDP_PASS)],
+    );
+    h.check(
+        "destination ::/0 dscp =46 then discard",
+        &[(long_chain().with(|k| k.dscp = 46), XDP_DROP)],
+    );
+
+    // The upper-layer protocol and the transport fields are unknown, so
+    // components on them do not match, whatever the bytes further in say
+    h.check(
+        "destination ::/0 next-header =tcp then discard",
+        &[(long_chain(), XDP_PASS), (tcp6().with(|k| k.ext_headers = 6), XDP_DROP)],
+    );
+    // 60 is the number of the extension header the walk stopped at
+    h.check(
+        "destination ::/0 next-header =60 then discard",
+        &[(long_chain(), XDP_PASS)],
+    );
+    h.check(
+        "destination ::/0 destination-port =80 then discard",
+        &[(long_chain(), XDP_PASS), (tcp6().with(|k| k.ext_headers = 6), XDP_DROP)],
+    );
+    h.check(
+        "destination ::/0 tcp-flags syn then discard",
+        &[(long_chain(), XDP_PASS)],
+    );
+
+    // One header that claims to be longer than the walk will follow
+    // (hdrlen 255 is 2048 bytes): the same applies
+    h.install_text(&["destination 2001:db8:2::/48 then discard"]);
+    let mut huge = tcp6().with(|k| k.ext_headers = 1).build();
+    huge[14 + 40 + 1] = 255;
+    assert_eq!(h.run(&huge).verdict, XDP_DROP);
+}
+
 #[test]
 #[ignore = "needs root: run with `make test-xdp`"]
 fn truncated_packets_never_fault() {
@@ -1119,6 +1191,79 @@ fn full_ruleset() {
     assert_eq!(h.verdict(&tcp4()), XDP_DROP);
 }
 
+/// The T bit: a matching rule that has it does not end evaluation.
+#[test]
+#[ignore = "needs root: run with `make test-xdp`"]
+fn non_terminal_rules_let_later_rules_apply() {
+    let mut h = Harness::new();
+    let target = v4("10.1.0.2", "10.2.0.2");
+    let dscp_of = |packet: &[u8]| packet[15] >> 2;
+
+    // A specific rule that marks and continues, then a broad discard.
+    // Without the T bit the first rule would accept the packet.
+    h.install_text(&[
+        "destination 10.2.0.2/32 then mark 46 continue",
+        "destination 10.2.0.0/24 then discard",
+    ]);
+    assert_eq!(h.verdict(&target), XDP_DROP);
+    h.install_text(&[
+        "destination 10.2.0.2/32 then mark 46",
+        "destination 10.2.0.0/24 then discard",
+    ]);
+    assert_eq!(h.verdict(&target), XDP_PASS);
+
+    // Continuing with nothing left to match is an accept, and the marking
+    // of the rule that continued is applied
+    h.install_text(&["destination 10.2.0.2/32 then mark 46 continue"]);
+    let out = h.run(&target.build());
+    assert_eq!((out.verdict, dscp_of(&out.packet)), (XDP_PASS, 46));
+
+    // Actions add up: of two markings the later rule's wins, and a rule
+    // that stops ends the chain
+    let chain = [
+        rule("destination 10.2.0.2/32 then mark 10 continue"),
+        rule("destination 10.2.0.0/24 then mark 20 continue"),
+        rule("destination 10.2.0.0/16 then accept"),
+        rule("destination 10.0.0.0/8 then discard"),
+    ];
+    // (a fresh program: counters follow a rule's NLRI, and the first of
+    // these has been installed above already)
+    let mut h = Harness::new();
+    h.install(&chain);
+    let out = h.run(&target.build());
+    assert_eq!((out.verdict, dscp_of(&out.packet)), (XDP_PASS, 20));
+    // Every rule up to the one that stopped has counted the packet
+    let matched: Vec<u64> = chain.iter().map(|r| h.stats(r).unwrap().matched_packets).collect();
+    assert_eq!(matched, [1, 1, 1, 0]);
+    // A packet outside the /16 skips to the discard
+    assert_eq!(h.verdict(&v4("10.1.0.2", "10.9.0.1")), XDP_DROP);
+
+    // A discard with the T bit is still a discard
+    h.install_text(&[
+        "destination 10.2.0.2/32 then discard continue",
+        "destination 10.2.0.0/24 then accept",
+    ]);
+    assert_eq!(h.verdict(&target), XDP_DROP);
+
+    // A rate limit that continues: under the limit the next rule decides,
+    // over it the packet is dropped there and then
+    let nlri = parse_command("announce flowspec destination 10.2.0.2/32").unwrap().flowspec;
+    let mut limit_and_continue = packet_rate(2.0);
+    limit_and_continue.extend_from_slice(&[0x80, 0x07, 0, 0, 0, 0, 0, 0x01]);
+    let limited = Rule::compile(&nlri, &limit_and_continue).unwrap();
+    let counted = rule("destination 10.2.0.0/24 then accept");
+    let mut h = Harness::new();
+    h.install(&[limited.clone(), counted.clone()]);
+    assert_eq!(
+        [h.verdict(&target), h.verdict(&target), h.verdict(&target)],
+        [XDP_PASS, XDP_PASS, XDP_DROP]
+    );
+    assert_eq!(h.stats(&limited).unwrap().matched_packets, 3);
+    assert_eq!(h.stats(&limited).unwrap().dropped_packets, 1);
+    // The dropped packet never reached the second rule
+    assert_eq!(h.stats(&counted).unwrap().matched_packets, 2);
+}
+
 /// The index must not change which rule wins: candidates found by prefix
 /// and rules that have to be tried for every packet are merged in
 /// evaluation order.
@@ -1349,7 +1494,7 @@ fn random_packet(rng: &mut Rng, v6: bool) -> Pkt {
     p.df = rng.chance(30);
     p.vlans = rng.pick(&[0, 0, 0, 1, 2]);
     p.ip_options = rng.pick(&[0, 0, 0, 1, 4]);
-    p.ext_headers = rng.pick(&[0, 0, 0, 1, 3]);
+    p.ext_headers = rng.pick(&[0, 0, 0, 1, 3, 5, 6, 7]);
     // A fragment that carries no transport header needs some payload
     if !p.has_l4() && p.payload == 0 {
         p.payload = 8;
@@ -1461,7 +1606,12 @@ fn random_rule_text(rng: &mut Rng, v6: bool) -> String {
     if fields.is_empty() {
         fields.push(if v6 { "destination ::/0".to_string() } else { "destination 0.0.0.0/0".to_string() });
     }
-    let action = if rng.chance(70) { " then discard" } else { "" };
+    // Mostly discard; some accept, some of those letting later rules run
+    let action = match rng.below(10) {
+        0..=5 => " then discard",
+        6 | 7 => "",
+        _ => " then continue",
+    };
     format!("{}{}", fields.join(" "), action)
 }
 

@@ -153,13 +153,17 @@ impl MpUnreachNlri {
 }
 
 /// Read a fixed-size attribute value, rejecting any other length
+#[cfg(test)]
 fn fixed<const N: usize>(name: &str, value: &[u8]) -> Result<[u8; N], DekuError> {
     value
         .try_into()
         .map_err(|_| malformed(format!("{}: length {} (expected {})", name, value.len(), N)))
 }
 
-/// Parse path attributes from raw bytes
+/// Parse path attributes from raw bytes, with no validation beyond their
+/// framing. Tests use it to look inside UPDATEs this speaker builds; what is
+/// received goes through [`super::validate::check_attributes`].
+#[cfg(test)]
 pub fn parse_path_attributes(data: &[u8]) -> Result<Vec<PathAttribute>, DekuError> {
     let mut attrs = Vec::new();
     let mut rest = data;

@@ -183,7 +183,8 @@ struct fs_rule {
 	__u8 n_flow;
 	__u8 n_tcp;
 	__u8 n_frag;
-	__u8 pad[7];
+	__u8 non_terminal; // T bit: go on to the following rules
+	__u8 pad[6];
 	__u32 dst[4];
 	__u32 dst_mask[4];
 	__u32 src[4];
@@ -347,6 +348,7 @@ struct pkt {
 	__u8 proto; // IPv4 protocol / IPv6 upper-layer protocol
 	__u8 dscp;
 	__u8 frag; // FS_FRAG_* bits this packet has
+	__u8 has_proto; // proto is known (the IPv6 header chain was walked)
 	__u8 has_ports;
 	__u8 has_tcp;
 	__u8 has_icmp;
@@ -370,14 +372,10 @@ struct scan {
 	__u32 run_first;  // ...starting at this one
 	struct cursor indexed;
 	struct cursor wild;
-	// Result: copied out of the matching rule
-	__u8 hit;
-	__u8 verdict;
+	// Result, collected over every rule applied to the packet
+	__u8 drop;
 	__u8 set_dscp;
 	__u8 dscp;
-	__u64 id;
-	__u64 rate;
-	__u64 burst;
 };
 
 static __always_inline int in_ranges(const struct fs_range *r, __u8 n, __u32 v)
@@ -420,7 +418,8 @@ static __always_inline int rule_matches(const struct fs_rule *r,
 		return 0;
 	if (r->has_src && !addr_matches(p->src, r->src, r->src_mask))
 		return 0;
-	if (r->n_proto && !in_ranges(r->proto, r->n_proto, p->proto))
+	if (r->n_proto &&
+	    (!p->has_proto || !in_ranges(r->proto, r->n_proto, p->proto)))
 		return 0;
 
 	// Port components never match a packet without TCP/UDP ports: another
@@ -491,8 +490,52 @@ static __always_inline void cursor_open(struct cursor *c, __u32 base,
 	cursor_advance(c);
 }
 
-// Test the rule in `slot`. Returns what a bpf_loop callback returns: 1 to
-// stop (a match, recorded in `s`), 0 to go on.
+// Returns 1 if the token bucket of rule `id` admits a packet of `cost`.
+// Updates are not atomic across CPUs; under contention the enforced rate is
+// approximate, which is acceptable for a mitigation limiter.
+static __always_inline int bucket_admits(__u64 id, __u64 rate, __u64 burst,
+					 __u64 cost)
+{
+	struct fs_bucket *b = bpf_map_lookup_elem(&buckets, &id);
+	__u64 now, elapsed_us, add, tokens;
+
+	if (!b)
+		return 1; // no limiter state: fail open
+
+	now = bpf_ktime_get_ns();
+	elapsed_us = (now - b->last_ns) / 1000;
+	tokens = b->tokens;
+
+	if (elapsed_us >= 1000000) {
+		// At least a second idle refills the bucket completely
+		tokens = burst;
+		b->last_ns = now;
+	} else {
+		add = elapsed_us * rate / 1000000;
+		if (add) {
+			tokens += add;
+			if (tokens > burst)
+				tokens = burst;
+			b->last_ns = now;
+		}
+	}
+
+	if (tokens < cost) {
+		b->tokens = tokens;
+		return 0;
+	}
+	b->tokens = tokens - cost;
+	return 1;
+}
+
+// Test the rule in `slot` and, if it matches, apply it: count it, charge
+// its rate limiter, note its DSCP marking. Returns what a bpf_loop callback
+// returns: 1 to stop scanning, 0 to go on.
+//
+// Scanning stops at a matching rule unless the rule has the T bit, in which
+// case the rules after it get their turn too and their actions add up
+// (RFC 8955 Section 7.3). A drop is final regardless. Of several markings
+// the last one applied wins, as in the nftables backend.
 static __always_inline long try_slot(struct scan *s, __u32 slot)
 {
 	__u32 key = s->rule_base + slot;
@@ -503,14 +546,32 @@ static __always_inline long try_slot(struct scan *s, __u32 slot)
 	if (!rule_matches(r, &s->p))
 		return 0;
 
-	s->hit = 1;
-	s->verdict = r->verdict;
-	s->set_dscp = r->set_dscp;
-	s->dscp = r->dscp;
-	s->id = r->id;
-	s->rate = r->rate;
-	s->burst = r->burst;
-	return 1;
+	int drop = r->verdict == FS_DROP;
+	if (r->verdict == FS_LIMIT_BYTES)
+		drop = !bucket_admits(r->id, r->rate, r->burst, s->p.len);
+	else if (r->verdict == FS_LIMIT_PACKETS)
+		drop = !bucket_admits(r->id, r->rate, r->burst, 1);
+
+	__u64 id = r->id;
+	struct fs_stats *st = bpf_map_lookup_elem(&stats, &id);
+	if (st) {
+		st->matched_packets += 1;
+		st->matched_bytes += s->p.len;
+		if (drop) {
+			st->dropped_packets += 1;
+			st->dropped_bytes += s->p.len;
+		}
+	}
+
+	if (drop) {
+		s->drop = 1;
+		return 1;
+	}
+	if (r->set_dscp) {
+		s->set_dscp = 1;
+		s->dscp = r->dscp;
+	}
+	return r->non_terminal ? 0 : 1;
 }
 
 // bpf_loop callback: test the next candidate rule.
@@ -556,44 +617,6 @@ static __always_inline __u8 frag_bits(__u16 offset, int more)
 // the verifier can bound them.
 #define FS_MAX_HDR_OFFSET 1024
 
-// Returns 1 if the token bucket of rule `id` admits a packet of `cost`.
-// Updates are not atomic across CPUs; under contention the enforced rate is
-// approximate, which is acceptable for a mitigation limiter.
-static __always_inline int bucket_admits(__u64 id, __u64 rate, __u64 burst,
-					 __u64 cost)
-{
-	struct fs_bucket *b = bpf_map_lookup_elem(&buckets, &id);
-	__u64 now, elapsed_us, add, tokens;
-
-	if (!b)
-		return 1; // no limiter state: fail open
-
-	now = bpf_ktime_get_ns();
-	elapsed_us = (now - b->last_ns) / 1000;
-	tokens = b->tokens;
-
-	if (elapsed_us >= 1000000) {
-		// At least a second idle refills the bucket completely
-		tokens = burst;
-		b->last_ns = now;
-	} else {
-		add = elapsed_us * rate / 1000000;
-		if (add) {
-			tokens += add;
-			if (tokens > burst)
-				tokens = burst;
-			b->last_ns = now;
-		}
-	}
-
-	if (tokens < cost) {
-		b->tokens = tokens;
-		return 0;
-	}
-	b->tokens = tokens - cost;
-	return 1;
-}
-
 SEC("xdp")
 int flowspec(struct xdp_md *ctx)
 {
@@ -638,6 +661,7 @@ int flowspec(struct xdp_md *ctx)
 		p->src[0] = ip->saddr;
 		p->dst[0] = ip->daddr;
 		p->proto = ip->protocol;
+		p->has_proto = 1;
 		p->len = ntohs(ip->tot_len);
 		p->dscp = ip->tos >> 2;
 		p->frag = frag_bits(frag_off & 0x1fff, frag_off & 0x2000);
@@ -664,18 +688,28 @@ int flowspec(struct xdp_md *ctx)
 		// Walk extension headers to the upper-layer protocol
 		// (RFC 8956 Section 3.3). Fragment state comes from the fragment
 		// header, if there is one.
+		//
+		// If the walk cannot be completed (a header runs past the
+		// packet or past what we are willing to follow, or there are
+		// more headers than the loop allows) the upper-layer protocol
+		// and everything behind it are unknown. The packet is still
+		// judged: rules on addresses, length, DSCP or flow label apply,
+		// and components that need the unknown fields do not match.
+		// Passing such a packet unjudged would let an attacker skip
+		// every rule by adding a large extension header.
 		__u8 next = ip6->nexthdr;
 		__u16 frag_offset = 0;
+		int walked = 0;
 		l4_off = l3_off + sizeof(*ip6);
 
 		for (int i = 0; i < 6; i++) {
 			if (l4_off > FS_MAX_HDR_OFFSET)
-				return XDP_PASS;
+				break;
 
 			if (next == NEXTHDR_FRAGMENT) {
 				struct frag_hdr *fh = data + l4_off;
 				if ((void *)(fh + 1) > data_end)
-					return XDP_PASS;
+					break;
 				__u16 fo = ntohs(fh->frag_off);
 				frag_offset = fo >> 3;
 				p->frag = frag_bits(frag_offset, fo & 1);
@@ -683,13 +717,15 @@ int flowspec(struct xdp_md *ctx)
 				l4_off += sizeof(*fh);
 				// Later fragments do not carry the headers that
 				// would follow
-				if (frag_offset)
+				if (frag_offset) {
+					walked = 1;
 					break;
+				}
 			} else if (next == NEXTHDR_HOP || next == NEXTHDR_ROUTING ||
 				   next == NEXTHDR_DEST || next == NEXTHDR_AUTH) {
 				struct ipv6_opt_hdr *oh = data + l4_off;
 				if ((void *)(oh + 1) > data_end)
-					return XDP_PASS;
+					break;
 				// AH counts 4-octet units, the others 8-octet
 				__u32 hdr_len = next == NEXTHDR_AUTH ?
 							(oh->hdrlen + 2) * 4 :
@@ -697,17 +733,29 @@ int flowspec(struct xdp_md *ctx)
 				next = oh->nexthdr;
 				l4_off += hdr_len;
 			} else {
+				walked = 1;
 				break;
 			}
 		}
-		p->proto = next;
+		// The loop may also end with the last header consumed and an
+		// upper-layer protocol in hand
+		if (!walked && l4_off <= FS_MAX_HDR_OFFSET &&
+		    next != NEXTHDR_FRAGMENT && next != NEXTHDR_HOP &&
+		    next != NEXTHDR_ROUTING && next != NEXTHDR_DEST &&
+		    next != NEXTHDR_AUTH)
+			walked = 1;
+		if (walked) {
+			p->proto = next;
+			p->has_proto = 1;
+		}
 	} else {
 		return XDP_PASS;
 	}
 
 	// Transport fields exist only in an unfragmented packet or a first
 	// fragment, and only if the header is really there
-	if (!(p->frag & FS_FRAG_ISF) && l4_off <= FS_MAX_HDR_OFFSET) {
+	if (p->has_proto && !(p->frag & FS_FRAG_ISF) &&
+	    l4_off <= FS_MAX_HDR_OFFSET) {
 		if (p->proto == IPPROTO_TCP || p->proto == IPPROTO_UDP) {
 			struct l4ports *ports = data + l4_off;
 			if ((void *)(ports + 1) <= data_end) {
@@ -788,27 +836,7 @@ int flowspec(struct xdp_md *ctx)
 	}
 	// Each iteration consumes one candidate; a rule is in one list only
 	bpf_loop(indexed_count + wild_count, scan_rule, &s, 0);
-	if (!s.hit)
-		return XDP_PASS;
-
-	// Apply the first matching rule
-	int drop = s.verdict == FS_DROP;
-	if (s.verdict == FS_LIMIT_BYTES)
-		drop = !bucket_admits(s.id, s.rate, s.burst, p->len);
-	else if (s.verdict == FS_LIMIT_PACKETS)
-		drop = !bucket_admits(s.id, s.rate, s.burst, 1);
-
-	struct fs_stats *st = bpf_map_lookup_elem(&stats, &s.id);
-	if (st) {
-		st->matched_packets += 1;
-		st->matched_bytes += p->len;
-		if (drop) {
-			st->dropped_packets += 1;
-			st->dropped_bytes += p->len;
-		}
-	}
-
-	if (drop)
+	if (s.drop)
 		return XDP_DROP;
 
 	if (s.set_dscp) {

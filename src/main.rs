@@ -14,7 +14,8 @@ use bgp::command::{parse_pipe_command, PipeCommand};
 use bgp::fsm::{Fsm, FsmAction, FsmConfig, FsmEvent, FsmState};
 use bgp::session::extract_flowspec;
 use bgp::session::extract_flowspec_withdrawals;
-use bgp::{Afi, Safi, Update};
+use bgp::validate::{check_attributes, AttrCheck, AttrContext};
+use bgp::{Afi, Open, PeerCapabilities, Safi, Update};
 use clap::Parser;
 use graceful::Retention;
 use rib::Rib;
@@ -56,8 +57,8 @@ struct Args {
     #[arg(long, default_value = "10.0.0.1", value_parser = parse_bgp_id)]
     bgp_id: u32,
 
-    /// Hold time in seconds
-    #[arg(long, default_value_t = 180)]
+    /// Hold time in seconds: 0 (no keepalives) or at least 3
+    #[arg(long, default_value_t = 180, value_parser = parse_hold_time)]
     hold_time: u16,
 
     /// Listen address (ip:port) - mutually exclusive with --connect
@@ -105,7 +106,7 @@ struct Args {
 
     /// Graceful Restart: the longest that rules of a lost session are
     /// kept, in seconds, whatever Restart Time the peer advertised
-    #[arg(long, default_value_t = 180)]
+    #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u64).range(0..=31_536_000))]
     stale_time: u64,
 }
 
@@ -141,6 +142,15 @@ fn create_backend(args: &Args) -> Result<Box<dyn Backend>, Box<dyn Error>> {
             })?;
             Ok(Box::new(backend))
         }
+    }
+}
+
+/// "The Hold Time MUST be either zero or at least three seconds"
+/// (RFC 4271 Section 4.2)
+fn parse_hold_time(s: &str) -> Result<u16, String> {
+    match s.parse::<u16>().map_err(|e| e.to_string())? {
+        1 | 2 => Err("must be 0 or at least 3".to_string()),
+        seconds => Ok(seconds),
     }
 }
 
@@ -382,7 +392,12 @@ async fn run<B: Backend + ?Sized>(
 
             match result {
                 Ok(FsmAction::ProcessUpdate(update)) => {
-                    commit_pending |= !handle_update(&update, rib, backend, &mut retention);
+                    let peer = fsm.peer_open().map(Open::capabilities).unwrap_or_default();
+                    // An UPDATE only arrives on an established session
+                    if let Some(ctx) = fsm.attr_context() {
+                        commit_pending |=
+                            !handle_update(&update, &ctx, &peer, rib, backend, &mut retention);
+                    }
                 }
                 Ok(FsmAction::SessionEstablished) => {
                     if let Some(peer) = fsm.peer_open() {
@@ -444,25 +459,37 @@ async fn run<B: Backend + ?Sized>(
                     // Typically a failed write: the connection is gone but
                     // the FSM has not seen that yet
                     error!("FSM error: {}", e);
-                    let _ = drive(fsm, FsmEvent::TcpConnectionFails).await;
+                    // If the peer said why before closing, that decides
+                    // how the session ended, not our failed write
+                    let event = match fsm.pending_notification().await {
+                        Some(notification) => FsmEvent::NotifMsg(notification),
+                        None => FsmEvent::TcpConnectionFails,
+                    };
+                    let _ = drive(fsm, event).await;
                 }
             }
         }
 
         // The session is over: remove its rules, or keep them as stale
-        let down = fsm.take_session_down();
-        let before = rib.len();
-        let changed = retention.session_ended(rib, down.as_ref(), tokio::time::Instant::now());
-        if rib.is_empty() {
-            if before > 0 {
-                info!("Session ended, removing {} rules", before);
+        // If an established session has just ended, remove its rules or
+        // keep them as stale. A connection attempt that failed before
+        // getting that far changes nothing: rules retained from the last
+        // session stay until their timer runs out.
+        let mut changed = false;
+        if let Some(down) = fsm.take_session_down() {
+            let before = rib.len();
+            changed = retention.session_ended(rib, &down, tokio::time::Instant::now());
+            if rib.is_empty() {
+                if before > 0 {
+                    info!("Session ended, removing {} rules", before);
+                }
+            } else {
+                info!(
+                    "Session ended, keeping {} rules while the peer restarts ({} removed)",
+                    rib.len(),
+                    before - rib.len()
+                );
             }
-        } else {
-            info!(
-                "Session ended, keeping {} rules while the peer restarts ({} removed)",
-                rib.len(),
-                before - rib.len()
-            );
         }
         if changed || commit_pending {
             commit_pending = !commit_rules(rib, backend);
@@ -523,25 +550,30 @@ fn expire_retained<B: Backend + ?Sized>(
 /// changed but the backend could not be updated.
 fn handle_update<B: Backend + ?Sized>(
     update: &Update,
+    ctx: &AttrContext,
+    peer: &PeerCapabilities,
     rib: &mut Rib,
     backend: &mut B,
     retention: &mut Retention,
 ) -> bool {
     info!("Received UPDATE");
-    let parsed = update.parse_attributes().and_then(|attrs| {
-        let announced = extract_flowspec(&attrs)?;
-        let withdrawn = extract_flowspec_withdrawals(&attrs)?;
-        Ok((attrs, announced, withdrawn))
-    });
-
-    // The FSM validates UPDATEs before handing them over, so this is a
-    // safety net: never act on a partially understood message.
-    let (attrs, announced, withdrawn) = match parsed {
-        Ok(parsed) => parsed,
-        Err(e) => {
-            warn!("  Ignoring UPDATE, parse error: {}", e);
+    // The FSM has already reset the session for errors that call for it.
+    // What is left is either sound, or bad in a way that costs only the
+    // routes this UPDATE announces (RFC 7606 treat-as-withdraw).
+    let (attrs, withdraw_reason) = match check_attributes(&update.path_attributes, ctx) {
+        AttrCheck::Accept(attrs) => (attrs, None),
+        AttrCheck::TreatAsWithdraw { attrs, reason } => (attrs, Some(reason)),
+        AttrCheck::Reset { reason, .. } => {
+            warn!("  Ignoring UPDATE: {}", reason);
             return true;
         }
+    };
+    // Syntax was checked with the attributes, so these cannot fail
+    let (Ok(announced), Ok(withdrawn)) =
+        (extract_flowspec(&attrs), extract_flowspec_withdrawals(&attrs))
+    else {
+        warn!("  Ignoring UPDATE: FlowSpec NLRI could not be read");
+        return true;
     };
 
     // End-of-RIB: an UPDATE holding nothing but an MP_UNREACH_NLRI with no
@@ -549,7 +581,10 @@ fn handle_update<B: Backend + ?Sized>(
     // for that family, so rules it has not announced again are gone.
     let end_of_rib = match attrs.as_slice() {
         [PathAttribute::MpUnreachNlri(unreach)]
-            if unreach.is_flowspec() && unreach.withdrawn.is_empty() =>
+            if unreach.is_flowspec()
+                && unreach.withdrawn.is_empty()
+                && update.withdrawn_routes.is_empty()
+                && update.nlri.is_empty() =>
         {
             Some(unreach.afi)
         }
@@ -559,7 +594,40 @@ fn handle_update<B: Backend + ?Sized>(
     for reason in announced.malformed.iter().chain(&withdrawn.malformed) {
         warn!("  Skipping malformed FlowSpec NLRI: {}", reason);
     }
-    let (announced, withdrawn) = (announced.nlris, withdrawn.nlris);
+    let (mut announced, mut withdrawn) = (announced.nlris, withdrawn.nlris);
+
+    // Treat-as-withdraw: the routes this UPDATE announces are handled as
+    // if it had withdrawn them, so a rule never stays in force on the
+    // strength of an UPDATE that could not be trusted
+    if let Some(reason) = withdraw_reason {
+        warn!(
+            "  Malformed UPDATE ({}): treating its {} announced rule(s) as withdrawn",
+            reason,
+            announced.len()
+        );
+        withdrawn.append(&mut announced);
+    }
+
+    // A family the peer did not advertise cannot be used in either
+    // direction (RFC 5492 Section 3)
+    announced.retain(|nlri| {
+        let negotiated = peer.supports(nlri.afi, Safi::FlowSpec);
+        if !negotiated {
+            warn!("  Ignoring {:?} FlowSpec rule, the peer did not advertise that family: {}", nlri.afi, nlri);
+        }
+        negotiated
+    });
+
+    // rt-redirect-ipv6 travels in the IPv6-Address-Specific Extended
+    // Communities attribute (25): 20-octet communities, type 0x00 sub-type
+    // 0x0d (RFC 8956 Section 6.1). Like the other redirects it cannot be
+    // enforced here.
+    let redirect_ipv6 = attrs.iter().any(|attr| match attr {
+        PathAttribute::Unknown { type_code: 25, data } => data
+            .chunks_exact(20)
+            .any(|community| community[0] & 0x3f == 0x00 && community[1] == 0x0d),
+        _ => false,
+    });
 
     let mut changed = false;
 
@@ -600,7 +668,11 @@ fn handle_update<B: Backend + ?Sized>(
 
         // A rule enters the table only if it compiles and the backend can
         // enforce it exactly; otherwise the route is treated as absent
-        let rule = match Rule::compile(nlri, &communities) {
+        let compiled = match redirect_ipv6 {
+            true => Err(rule::CompileError::Unsupported("redirect action".to_string())),
+            false => Rule::compile(nlri, &communities),
+        };
+        let rule = match compiled {
             Ok(rule) => match backend.check(&rule) {
                 Ok(()) => {
                     info!("  Rule {}: {:?}", rule.id, rule.action);
