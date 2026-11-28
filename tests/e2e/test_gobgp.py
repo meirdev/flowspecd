@@ -116,6 +116,31 @@ class RulesFromPeer(GoBGPTest):
         self.daemon.wait_ruleset([("meta nfproto ipv4 ip daddr 10.7.8.0/24", "drop")])
         self.assertIn("redirect action", self.daemon.log())
 
+    def test_terminal_action_bit_lets_later_rules_apply(self):
+        self.session()
+        # gobgp's "action terminal" sets the T bit, which means: go on
+        # evaluating the rules that follow (RFC 8955 Section 7.3)
+        self.gobgp.add(V4, "match destination 10.2.0.2/32 then mark 46 action terminal")
+        self.gobgp.add(V4, "match destination 10.2.0.3/32 then action terminal")
+        self.gobgp.add(V4, "match destination 10.2.0.4/32 then rate-limit 8000 action terminal")
+        self.gobgp.add(V4, "match destination 10.2.0.0/24 then discard")
+        self.daemon.wait_ruleset([
+            ("meta nfproto ipv4 ip daddr 10.2.0.2/32", "ip dscp set 46 continue"),
+            ("meta nfproto ipv4 ip daddr 10.2.0.3/32", "continue"),
+            ("meta nfproto ipv4 ip daddr 10.2.0.4/32", "limit 8000 bytes/second continue"),
+            ("meta nfproto ipv4 ip daddr 10.2.0.0/24", "drop"),
+        ])
+
+    def test_non_terminal_rule_with_alternatives(self):
+        self.session()
+        # Source or destination port: two alternatives, one action
+        self.gobgp.add(V4, "match destination 10.2.0.2/32 port ==53 then mark 46 action terminal")
+        base = "meta nfproto ipv4 ip daddr 10.2.0.2/32 meta l4proto { 6, 17 } "
+        self.daemon.wait_ruleset([
+            (base + "th dport 53", "ip dscp set 46 continue"),
+            (base + "th sport 53", "ip dscp set 46 continue"),
+        ])
+
     def test_withdraw(self):
         self.session()
         keep = "match destination 10.0.0.0/24 then discard"
@@ -189,6 +214,23 @@ class RulesToPeer(GoBGPTest):
             "destination-port [ =53 >=5000&<=5100 ]"
         )
         wait_for(lambda: [nlri for nlri, _, _ in self.gobgp.received(V4)] == [frag], "the withdrawal")
+
+    def test_several_actions_and_the_terminal_bit(self):
+        self.session()
+        self.daemon.command("announce flowspec destination 198.51.100.0/24 then mark 46 continue")
+        self.daemon.command("announce flowspec destination 198.51.101.0/24 then rate-limit 8000 mark 10")
+        self.daemon.command("announce flowspec destination 198.51.102.0/24 then accept")
+        received = wait_for(lambda: len(self.gobgp.received(V4)) == 3 and self.gobgp.received(V4), "three rules")
+        attributes = {nlri: text for nlri, _, text in received}
+        marked = attributes["[destination: 198.51.100.0/24]"]
+        self.assertIn("remark: 46", marked)
+        self.assertIn("action: terminal", marked)
+        limited = attributes["[destination: 198.51.101.0/24]"]
+        self.assertIn("rate: 8000", limited)
+        self.assertIn("remark: 10", limited)
+        self.assertNotIn("terminal", limited)
+        # accept stops evaluation: the traffic-action community without T
+        self.assertNotIn("terminal", attributes["[destination: 198.51.102.0/24]"])
 
     def test_rules_given_before_the_session_are_sent(self):
         self.daemon = self.flowspecd()

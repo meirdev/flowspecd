@@ -25,6 +25,14 @@ const DEFAULT_LOCAL_ACTION: TrafficAction = TrafficAction::RateBytes {
     rate: 0.0,
 };
 
+/// The actions of a locally announced route as given, or discard
+fn local_actions(given: &[TrafficAction]) -> Vec<TrafficAction> {
+    match given {
+        [] => vec![DEFAULT_LOCAL_ACTION],
+        given => given.to_vec(),
+    }
+}
+
 /// BGP FSM states per RFC 4271 Section 8.2.2
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FsmState {
@@ -174,7 +182,7 @@ pub enum FsmAction {
     ReleaseResources,
     /// Send UPDATE message with FlowSpec
     SendUpdate {
-        announce: Option<(FlowSpecNlri, TrafficAction)>,
+        announce: Option<(FlowSpecNlri, Vec<TrafficAction>)>,
         withdraw: Option<FlowSpecNlri>,
     },
     /// The peer asked for our routes of this family again
@@ -284,7 +292,7 @@ impl PeerInfo {
 async fn send_flowspec(
     session: &mut Session,
     peer: &PeerInfo,
-    announce: Option<(&FlowSpecNlri, &TrafficAction)>,
+    announce: Option<(&FlowSpecNlri, &[TrafficAction])>,
     withdraw: Option<&FlowSpecNlri>,
 ) -> Result<(), FsmError> {
     let mut builder = UpdateBuilder::with_context(peer.path);
@@ -299,9 +307,9 @@ async fn send_flowspec(
         }
     }
 
-    if let Some((nlri, action)) = announce {
+    if let Some((nlri, actions)) = announce {
         info!("Announcing: {}", nlri);
-        builder.announce(nlri.clone(), action.clone());
+        builder.announce(nlri.clone(), actions.to_vec());
     }
     if let Some(nlri) = withdraw {
         info!("Withdrawing: {}", nlri);
@@ -385,7 +393,7 @@ pub struct Fsm {
 
     /// Routes injected through the command pipe. They outlive the session
     /// and are announced again each time one is established.
-    local_routes: HashMap<FlowSpecNlri, TrafficAction>,
+    local_routes: HashMap<FlowSpecNlri, Vec<TrafficAction>>,
 
     /// Set once a shutdown command has been received
     shutdown_requested: bool,
@@ -538,8 +546,8 @@ impl Fsm {
             return Ok(());
         };
         let peer = PeerInfo::new(&self.config, peer);
-        for (nlri, action) in &self.local_routes {
-            send_flowspec(session, &peer, Some((nlri, action)), None).await?;
+        for (nlri, actions) in &self.local_routes {
+            send_flowspec(session, &peer, Some((nlri, actions.as_slice())), None).await?;
         }
 
         // End-of-RIB for each family, also when there was nothing to send:
@@ -560,8 +568,8 @@ impl Fsm {
 
         match cmd.operation {
             Operation::Announce => {
-                let action = cmd.action.clone().unwrap_or(DEFAULT_LOCAL_ACTION);
-                self.local_routes.insert(cmd.flowspec.clone(), action);
+                self.local_routes
+                    .insert(cmd.flowspec.clone(), local_actions(&cmd.actions));
             }
             Operation::Withdraw => {
                 self.local_routes.remove(&cmd.flowspec);
@@ -719,8 +727,8 @@ impl Fsm {
 
                 let (announce, withdraw) = match cmd.operation {
                     Operation::Announce => {
-                        let action = cmd.action.unwrap_or(DEFAULT_LOCAL_ACTION);
-                        (Some((cmd.flowspec, action)), None)
+                        let actions = local_actions(&cmd.actions);
+                        (Some((cmd.flowspec, actions)), None)
                     }
                     Operation::Withdraw => (None, Some(cmd.flowspec)),
                 };
@@ -1562,7 +1570,9 @@ impl Fsm {
                     return Ok(None);
                 };
                 let peer = PeerInfo::new(&self.config, peer);
-                let announce = announce.as_ref().map(|(nlri, action)| (nlri, action));
+                let announce = announce
+                    .as_ref()
+                    .map(|(nlri, actions)| (nlri, actions.as_slice()));
                 send_flowspec(session, &peer, announce, withdraw.as_ref()).await?;
                 Ok(None)
             }
@@ -1584,9 +1594,9 @@ impl Fsm {
 
                 info!("Peer asked for {:?} FlowSpec routes again", family);
                 let peer = PeerInfo::new(&self.config, peer);
-                for (nlri, action) in &self.local_routes {
+                for (nlri, actions) in &self.local_routes {
                     if nlri.afi == family {
-                        send_flowspec(session, &peer, Some((nlri, action)), None).await?;
+                        send_flowspec(session, &peer, Some((nlri, actions.as_slice())), None).await?;
                     }
                 }
                 Ok(None)
@@ -1833,8 +1843,8 @@ mod tests {
         fsm.handle_event(cmd("withdraw flowspec destination-port =443"));
         assert_eq!(fsm.local_routes.len(), 1);
         assert!(matches!(
-            fsm.local_routes.values().next(),
-            Some(TrafficAction::RateBytes { rate, .. }) if *rate == 1000.0
+            fsm.local_routes.values().next().map(Vec::as_slice),
+            Some([TrafficAction::RateBytes { rate, .. }]) if *rate == 1000.0
         ));
     }
 

@@ -218,6 +218,11 @@ pub struct Action {
     pub verdict: Verdict,
     /// Rewrite DSCP of traffic that is not dropped
     pub dscp: Option<u8>,
+    /// The T bit of the traffic-action community (RFC 8955 Section 7.3):
+    /// after this rule has been applied to a packet it did not drop,
+    /// evaluation goes on with the rules that follow, whose actions apply
+    /// as well. When false, this rule's decision is final.
+    pub continues: bool,
 }
 
 /// Stable identifier of a rule, derived from its NLRI. The same NLRI gives
@@ -562,6 +567,7 @@ fn compile_action(ext_communities: &[u8]) -> Result<Action, CompileError> {
     let mut bytes_rate = None;
     let mut packets_rate = None;
     let mut dscp = None;
+    let mut continues = None;
 
     for chunk in ext_communities.chunks_exact(8) {
         // Communities that are not FlowSpec actions (route targets, ...) fail
@@ -579,10 +585,11 @@ fn compile_action(ext_communities: &[u8]) -> Result<Action, CompileError> {
             TrafficAction::TrafficMarking { dscp: value, .. } => {
                 dscp.get_or_insert(value);
             }
-            // Not implemented: sampling (S bit), and continuing with later
-            // rules after a match (T bit set). Evaluation always stops at
-            // the first matching rule.
-            TrafficAction::Action { .. } => {}
+            // The S bit (sampling) is not implemented. If the community is
+            // given twice, the first one counts.
+            TrafficAction::Action { non_terminal, .. } => {
+                continues.get_or_insert(non_terminal);
+            }
             TrafficAction::RedirectAs2 { .. }
             | TrafficAction::RedirectIpv4 { .. }
             | TrafficAction::RedirectAs4 { .. } => {
@@ -604,7 +611,11 @@ fn compile_action(ext_communities: &[u8]) -> Result<Action, CompileError> {
         }
     };
 
-    Ok(Action { verdict, dscp })
+    Ok(Action {
+        verdict,
+        dscp,
+        continues: continues.unwrap_or(false),
+    })
 }
 
 #[cfg(test)]
@@ -899,8 +910,7 @@ mod tests {
             rule.action,
             Action {
                 verdict: Verdict::Accept,
-                dscp: None
-            }
+                dscp: None, continues: false }
         );
         // A route target is not a FlowSpec action
         let rt = [0x00, 0x02, 0xFD, 0xE9, 0, 0, 0, 100];
@@ -932,9 +942,37 @@ mod tests {
             compile_action(&c).unwrap(),
             Action {
                 verdict: Verdict::LimitBytes(1000),
-                dscp: Some(46)
+                dscp: Some(46), continues: false }
+        );
+    }
+
+    #[test]
+    fn test_action_t_bit() {
+        // traffic-action with the T bit (the last bit) set, then clear
+        let continues = [0x80, 0x07, 0, 0, 0, 0, 0, 0x01];
+        let stops = [0x80, 0x07, 0, 0, 0, 0, 0, 0x00];
+        assert!(compile_action(&continues).unwrap().continues);
+        assert!(!compile_action(&stops).unwrap().continues);
+        // No traffic-action community: evaluation stops
+        assert!(!compile_action(&DISCARD).unwrap().continues);
+        // The S bit alone does not make a rule continue
+        assert!(!compile_action(&[0x80, 0x07, 0, 0, 0, 0, 0, 0x02]).unwrap().continues);
+
+        // It combines with the other actions
+        let mut marked = vec![0x80, 0x09, 0, 0, 0, 0, 0, 46];
+        marked.extend_from_slice(&continues);
+        assert_eq!(
+            compile_action(&marked).unwrap(),
+            Action {
+                verdict: Verdict::Accept,
+                dscp: Some(46),
+                continues: true
             }
         );
+        // The first traffic-action community counts
+        let mut both = stops.to_vec();
+        both.extend_from_slice(&continues);
+        assert!(!compile_action(&both).unwrap().continues);
     }
 
     #[test]

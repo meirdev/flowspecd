@@ -103,7 +103,9 @@ struct FsRule {
     n_flow: u8,
     n_tcp: u8,
     n_frag: u8,
-    pad: [u8; 7],
+    /// T bit: evaluation continues with the following rules
+    non_terminal: u8,
+    pad: [u8; 6],
     /// Network byte order; IPv4 in the first four bytes
     dst: [u8; 16],
     dst_mask: [u8; 16],
@@ -359,6 +361,7 @@ fn compile(rule: &Rule) -> Result<FsRule, XdpError> {
             (out.rate, out.burst) = limit(rate, 1);
         }
     }
+    out.non_terminal = rule.action.continues as u8;
     if let Some(dscp) = rule.action.dscp {
         out.set_dscp = 1;
         out.dscp = dscp & 0x3f;
