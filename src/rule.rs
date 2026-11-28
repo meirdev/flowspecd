@@ -218,6 +218,11 @@ pub struct Action {
     pub verdict: Verdict,
     /// Rewrite DSCP of traffic that is not dropped
     pub dscp: Option<u8>,
+    /// The T bit of the traffic-action community (RFC 8955 Section 7.3):
+    /// after this rule has been applied to a packet it did not drop,
+    /// evaluation goes on with the rules that follow, whose actions apply
+    /// as well. When false, this rule's decision is final.
+    pub continues: bool,
 }
 
 /// Stable identifier of a rule, derived from its NLRI. The same NLRI gives
@@ -334,11 +339,24 @@ fn compile_match(nlri: &FlowSpecNlri) -> Result<FlowMatch, CompileError> {
             (Component::PacketLength(v), _) => {
                 m.packet_len = Some(numeric("packet-length", v, MAX_PACKET_LEN)?)
             }
-            (Component::Dscp(v), _) => m.dscp = Some(numeric("dscp", v, MAX_DSCP)?),
-            (Component::TcpFlags(v), _) => {
-                m.tcp_flags = Some(bitmask("tcp-flags", v, TCP_FLAGS_BITS)?)
+            (Component::Dscp(v), _) => {
+                // "The six least significant bits contain the DSCP value.
+                // All other bits SHOULD be treated as 0." (Section 4.2.2.11)
+                let six_bits: Vec<NumericMatch> = v
+                    .iter()
+                    .map(|m| NumericMatch {
+                        op: m.op,
+                        value: m.value & MAX_DSCP as u64,
+                    })
+                    .collect();
+                m.dscp = Some(numeric("dscp", &six_bits, MAX_DSCP)?)
             }
-            (Component::Fragment(v), _) => m.fragment = Some(bitmask("fragment", v, frag_bits)?),
+            (Component::TcpFlags(v), _) => {
+                m.tcp_flags = Some(bitmask("tcp-flags", v, TCP_FLAGS_BITS, !TCP_FLAGS_BITS)?)
+            }
+            (Component::Fragment(v), _) => {
+                m.fragment = Some(bitmask("fragment", v, frag_bits, 0)?)
+            }
         }
     }
 
@@ -421,7 +439,19 @@ fn numeric(
 /// - neither:  at least one bit of the value is set
 /// - `not`:    no bit of the value is set
 /// - both:     at least one bit of the value is clear
-fn bit_term(m: &BitmaskMatch, field_bits: u16) -> Vec<BitMatch> {
+///
+/// `zero_bits` are positions the packet field never has set (the TCP data
+/// offset nibble, "always treated as 0"): a value asking for one of them
+/// can never be all-set.
+fn bit_term(m: &BitmaskMatch, field_bits: u16, zero_bits: u16) -> Vec<BitMatch> {
+    if m.op.match_ && (m.value as u16) & zero_bits != 0 {
+        return match m.op.not {
+            // "all set" is never true
+            false => vec![],
+            // ...so "not all set" always is
+            true => vec![BitMatch { mask: 0, value: 0 }],
+        };
+    }
     let value = (m.value as u16) & field_bits;
     let each_bit = (0..16).map(|i| 1u16 << i).filter(|bit| value & bit != 0);
 
@@ -451,6 +481,7 @@ fn bitmask(
     name: &'static str,
     matches: &[BitmaskMatch],
     field_bits: u16,
+    zero_bits: u16,
 ) -> Result<Vec<BitMatch>, CompileError> {
     let mut result: Vec<BitMatch> = Vec::new();
     let mut group: Option<Vec<BitMatch>> = None;
@@ -468,7 +499,7 @@ fn bitmask(
     };
 
     for m in matches {
-        let term = bit_term(m, field_bits);
+        let term = bit_term(m, field_bits, zero_bits);
         group = Some(match group {
             Some(current) if m.op.and => {
                 // AND of two alternative lists: every compatible pairing
@@ -536,6 +567,7 @@ fn compile_action(ext_communities: &[u8]) -> Result<Action, CompileError> {
     let mut bytes_rate = None;
     let mut packets_rate = None;
     let mut dscp = None;
+    let mut continues = None;
 
     for chunk in ext_communities.chunks_exact(8) {
         // Communities that are not FlowSpec actions (route targets, ...) fail
@@ -553,9 +585,11 @@ fn compile_action(ext_communities: &[u8]) -> Result<Action, CompileError> {
             TrafficAction::TrafficMarking { dscp: value, .. } => {
                 dscp.get_or_insert(value);
             }
-            // Sampling is not implemented; the terminal bit needs no handling
-            // because rules are evaluated first-match
-            TrafficAction::Action { .. } => {}
+            // The S bit (sampling) is not implemented. If the community is
+            // given twice, the first one counts.
+            TrafficAction::Action { non_terminal, .. } => {
+                continues.get_or_insert(non_terminal);
+            }
             TrafficAction::RedirectAs2 { .. }
             | TrafficAction::RedirectIpv4 { .. }
             | TrafficAction::RedirectAs4 { .. } => {
@@ -577,7 +611,11 @@ fn compile_action(ext_communities: &[u8]) -> Result<Action, CompileError> {
         }
     };
 
-    Ok(Action { verdict, dscp })
+    Ok(Action {
+        verdict,
+        dscp,
+        continues: continues.unwrap_or(false),
+    })
 }
 
 #[cfg(test)]
@@ -714,7 +752,7 @@ mod tests {
     fn test_bitmask_terms() {
         const SYN: u64 = 0x02;
         const ACK: u64 = 0x10;
-        let one = |m| bitmask("f", &[m], TCP_FLAGS_BITS).unwrap();
+        let one = |m| bitmask("f", &[m], TCP_FLAGS_BITS, !TCP_FLAGS_BITS).unwrap();
 
         // match: SYN and ACK both set
         assert_eq!(
@@ -756,7 +794,7 @@ mod tests {
         let tests = bitmask(
             "f",
             &[bits(true, false, false, 0x02), bits(false, true, true, 0x10)],
-            TCP_FLAGS_BITS,
+            TCP_FLAGS_BITS, !TCP_FLAGS_BITS
         )
         .unwrap();
         assert_eq!(
@@ -769,16 +807,34 @@ mod tests {
 
         // SYN set AND SYN clear can never match
         assert_eq!(
-            bitmask(
-                "tcp-flags",
-                &[bits(true, false, false, 0x02), bits(false, true, true, 0x02)],
-                TCP_FLAGS_BITS
-            ),
+            bitmask("tcp-flags", &[bits(true, false, false, 0x02), bits(false, true, true, 0x02)], TCP_FLAGS_BITS, !TCP_FLAGS_BITS),
             Err(CompileError::Unsatisfiable("tcp-flags"))
         );
 
         // "any of no bits" is false
-        assert!(bitmask("f", &[bits(false, false, false, 0)], TCP_FLAGS_BITS).is_err());
+        assert!(bitmask("f", &[bits(false, false, false, 0)], TCP_FLAGS_BITS, !TCP_FLAGS_BITS).is_err());
+    }
+
+    #[test]
+    fn test_tcp_flag_bits_in_the_data_offset_never_match() {
+        // A 2-octet value with a bit in the data offset nibble, which the
+        // packet field never has set
+        let all = |not| bitmask("f", &[bits(true, not, false, 0x1002)], TCP_FLAGS_BITS, !TCP_FLAGS_BITS);
+        // "all of these set" can never be true...
+        assert_eq!(all(false), Err(CompileError::Unsatisfiable("f")));
+        // ...and "not all set" always is
+        assert_eq!(all(true).unwrap(), vec![BitMatch { mask: 0, value: 0 }]);
+        // "any set" just loses the impossible bit
+        let any = bitmask("f", &[bits(false, false, false, 0x1002)], TCP_FLAGS_BITS, !TCP_FLAGS_BITS);
+        assert_eq!(any.unwrap(), vec![BitMatch { mask: 0x02, value: 0x02 }]);
+    }
+
+    #[test]
+    fn test_dscp_uses_six_bits() {
+        // 0xEE with the two upper bits ignored is 46
+        let nlri = v4(vec![Component::Dscp(vec![num(false, false, true, false, 0xEE)])]);
+        let rule = Rule::compile(&nlri, &DISCARD).unwrap();
+        assert_eq!(rule.matches.dscp.unwrap().ranges(), &[(46, 46)]);
     }
 
     #[test]
@@ -854,8 +910,7 @@ mod tests {
             rule.action,
             Action {
                 verdict: Verdict::Accept,
-                dscp: None
-            }
+                dscp: None, continues: false }
         );
         // A route target is not a FlowSpec action
         let rt = [0x00, 0x02, 0xFD, 0xE9, 0, 0, 0, 100];
@@ -887,9 +942,37 @@ mod tests {
             compile_action(&c).unwrap(),
             Action {
                 verdict: Verdict::LimitBytes(1000),
-                dscp: Some(46)
+                dscp: Some(46), continues: false }
+        );
+    }
+
+    #[test]
+    fn test_action_t_bit() {
+        // traffic-action with the T bit (the last bit) set, then clear
+        let continues = [0x80, 0x07, 0, 0, 0, 0, 0, 0x01];
+        let stops = [0x80, 0x07, 0, 0, 0, 0, 0, 0x00];
+        assert!(compile_action(&continues).unwrap().continues);
+        assert!(!compile_action(&stops).unwrap().continues);
+        // No traffic-action community: evaluation stops
+        assert!(!compile_action(&DISCARD).unwrap().continues);
+        // The S bit alone does not make a rule continue
+        assert!(!compile_action(&[0x80, 0x07, 0, 0, 0, 0, 0, 0x02]).unwrap().continues);
+
+        // It combines with the other actions
+        let mut marked = vec![0x80, 0x09, 0, 0, 0, 0, 0, 46];
+        marked.extend_from_slice(&continues);
+        assert_eq!(
+            compile_action(&marked).unwrap(),
+            Action {
+                verdict: Verdict::Accept,
+                dscp: Some(46),
+                continues: true
             }
         );
+        // The first traffic-action community counts
+        let mut both = stops.to_vec();
+        both.extend_from_slice(&continues);
+        assert!(!compile_action(&both).unwrap().continues);
     }
 
     #[test]

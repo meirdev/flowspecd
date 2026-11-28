@@ -53,17 +53,22 @@ impl Retention {
         self.stale_until = None;
     }
 
-    /// The session has ended. Returns true if the rule table changed.
+    /// An established session has ended. Returns true if the rule table
+    /// changed.
     ///
     /// If it ended gracefully with a peer that does Graceful Restart, the
     /// rules of the families the peer listed are kept as stale until the
     /// peer's Restart Time runs out. Everything else is removed.
-    pub fn session_ended(&mut self, rib: &mut Rib, down: Option<&SessionDown>, now: Instant) -> bool {
-        let retained = down
+    ///
+    /// Only call this for a session that was established: a connection
+    /// attempt that fails part way says nothing about the retained rules,
+    /// which stay until the peer's Restart Time is up.
+    pub fn session_ended(&mut self, rib: &mut Rib, down: &SessionDown, now: Instant) -> bool {
+        let retained = Some(down)
             .filter(|down| self.enabled && down.graceful)
-            .and_then(|down| Some((down, down.peer.graceful_restart.as_ref()?)));
+            .and_then(|down| down.peer.graceful_restart.as_ref());
 
-        let Some((down, peer)) = retained else {
+        let Some(peer) = retained else {
             let changed = !rib.is_empty();
             rib.clear();
             self.stop_timers();
@@ -76,15 +81,18 @@ impl Retention {
         // Not when NOTIFICATIONs are graceful (RFC 8538 Section 4.1).
         if !down.notification_graceful {
             removed += rib.remove_stale(|_| true);
+            self.stale_until = None;
         }
         removed += rib.mark_stale(|afi| peer.covers(afi, Safi::FlowSpec));
 
         if rib.stale_count(None) == 0 {
             self.stop_timers();
         } else {
-            let stale_until = now + self.stale_time;
+            // Rules that were stale already keep their bound: a peer that
+            // keeps flapping must not push it out each time (RFC 8538
+            // Section 4.1, "an upper bound on the amount of time")
+            let stale_until = *self.stale_until.get_or_insert(now + self.stale_time);
             let restart_by = now + Duration::from_secs(peer.restart_time as u64);
-            self.stale_until = Some(stale_until);
             self.deadline = Some(restart_by.min(stale_until));
         }
         removed > 0
@@ -204,29 +212,24 @@ mod tests {
         // The session ended in a way that does not allow retention
         let mut rib = rib_with(&[(Afi::Ipv4, 80)]);
         let mut r = retention();
-        assert!(r.session_ended(&mut rib, Some(&down(both(true), false)), now));
+        assert!(r.session_ended(&mut rib, &down(both(true), false), now));
         assert!(rib.is_empty());
         assert_eq!(r.deadline(), None);
 
         // The peer does not do Graceful Restart
         let mut rib = rib_with(&[(Afi::Ipv4, 80)]);
         let plain = down(PeerCapabilities::default(), true);
-        assert!(retention().session_ended(&mut rib, Some(&plain), now));
+        assert!(retention().session_ended(&mut rib, &plain, now));
         assert!(rib.is_empty());
 
         // It is switched off here
         let mut rib = rib_with(&[(Afi::Ipv4, 80)]);
         let mut off = Retention::new(false, STALE_TIME);
-        assert!(off.session_ended(&mut rib, Some(&down(both(true), true)), now));
-        assert!(rib.is_empty());
-
-        // Nothing is known about how it ended
-        let mut rib = rib_with(&[(Afi::Ipv4, 80)]);
-        assert!(retention().session_ended(&mut rib, None, now));
+        assert!(off.session_ended(&mut rib, &down(both(true), true), now));
         assert!(rib.is_empty());
 
         // An empty table does not change
-        assert!(!retention().session_ended(&mut Rib::new(), None, now));
+        assert!(!retention().session_ended(&mut Rib::new(), &down(both(true), false), now));
     }
 
     #[test]
@@ -236,7 +239,7 @@ mod tests {
         let mut r = retention();
 
         // Nothing is removed: the data plane is untouched
-        assert!(!r.session_ended(&mut rib, Some(&down(both(true), true)), now));
+        assert!(!r.session_ended(&mut rib, &down(both(true), true), now));
         assert_eq!(rib.len(), 2);
         assert_eq!(rib.stale_count(None), 2);
         // The peer said it needs 120 s, less than the stale time
@@ -257,7 +260,7 @@ mod tests {
         let mut rib = rib_with(&[(Afi::Ipv4, 80)]);
         let mut r = retention();
         let slow = peer(4095, &[(Afi::Ipv4, true)]);
-        r.session_ended(&mut rib, Some(&down(slow, true)), now);
+        r.session_ended(&mut rib, &down(slow, true), now);
         assert_eq!(r.deadline(), Some(now + STALE_TIME));
     }
 
@@ -267,14 +270,14 @@ mod tests {
         let mut rib = rib_with(&[(Afi::Ipv4, 80), (Afi::Ipv6, 80)]);
         let v4_only = peer(120, &[(Afi::Ipv4, true)]);
         // The IPv6 rule goes at once
-        assert!(retention().session_ended(&mut rib, Some(&down(v4_only, true)), now));
+        assert!(retention().session_ended(&mut rib, &down(v4_only, true), now));
         assert_eq!(rib.len(), 1);
         assert!(rib.contains(&nlri(Afi::Ipv4, 80)));
 
         // A helper-only peer lists no family: nothing is retained
         let mut rib = rib_with(&[(Afi::Ipv4, 80)]);
         let mut r = retention();
-        assert!(r.session_ended(&mut rib, Some(&down(peer(120, &[]), true)), now));
+        assert!(r.session_ended(&mut rib, &down(peer(120, &[]), true), now));
         assert!(rib.is_empty());
         assert_eq!(r.deadline(), None);
     }
@@ -284,7 +287,7 @@ mod tests {
         let now = Instant::now();
         let mut rib = rib_with(&[(Afi::Ipv4, 80), (Afi::Ipv4, 81), (Afi::Ipv6, 80)]);
         let mut r = retention();
-        r.session_ended(&mut rib, Some(&down(both(true), true)), now);
+        r.session_ended(&mut rib, &down(both(true), true), now);
 
         // The peer is back and preserved its state: nothing changes yet,
         // and the wait for End-of-RIB is bounded by the stale time
@@ -320,7 +323,7 @@ mod tests {
         ] {
             let mut rib = rib_with(&[(Afi::Ipv4, 80), (Afi::Ipv6, 80)]);
             let mut r = retention();
-            r.session_ended(&mut rib, Some(&down(both(true), true)), now);
+            r.session_ended(&mut rib, &down(both(true), true), now);
             assert!(r.session_established(&mut rib, &new_open));
             assert!(rib.is_empty());
             assert_eq!(r.deadline(), None);
@@ -329,7 +332,7 @@ mod tests {
         // Per family: only IPv4 was preserved
         let mut rib = rib_with(&[(Afi::Ipv4, 80), (Afi::Ipv6, 80)]);
         let mut r = retention();
-        r.session_ended(&mut rib, Some(&down(both(true), true)), now);
+        r.session_ended(&mut rib, &down(both(true), true), now);
         let mixed = peer(120, &[(Afi::Ipv4, true), (Afi::Ipv6, false)]);
         assert!(r.session_established(&mut rib, &mixed));
         assert_eq!(rib.len(), 1);
@@ -341,7 +344,7 @@ mod tests {
         let now = Instant::now();
         let mut rib = rib_with(&[(Afi::Ipv4, 80)]);
         let mut r = retention();
-        r.session_ended(&mut rib, Some(&down(both(true), true)), now);
+        r.session_ended(&mut rib, &down(both(true), true), now);
         r.session_established(&mut rib, &both(true));
 
         // Past the Restart Time the rules stay, since the peer is back...
@@ -361,10 +364,10 @@ mod tests {
         // End-of-RIB: the rule that was already stale goes
         let mut rib = rib_with(&[(Afi::Ipv4, 80)]);
         let mut r = retention();
-        r.session_ended(&mut rib, Some(&down(both(true), true)), now);
+        r.session_ended(&mut rib, &down(both(true), true), now);
         r.session_established(&mut rib, &both(true));
         announce(&mut rib, Afi::Ipv4, 81);
-        assert!(r.session_ended(&mut rib, Some(&down(both(true), true)), later));
+        assert!(r.session_ended(&mut rib, &down(both(true), true), later));
         assert!(!rib.contains(&nlri(Afi::Ipv4, 80)));
         assert!(rib.contains(&nlri(Afi::Ipv4, 81)));
         assert_eq!(rib.stale_count(None), 1);
@@ -377,11 +380,35 @@ mod tests {
             notification_graceful: true,
             ..down(both(true), true)
         };
-        r.session_ended(&mut rib, Some(&graceful_notifications), now);
+        r.session_ended(&mut rib, &graceful_notifications, now);
         r.session_established(&mut rib, &both(true));
         announce(&mut rib, Afi::Ipv4, 81);
-        assert!(!r.session_ended(&mut rib, Some(&graceful_notifications), later));
+        assert!(!r.session_ended(&mut rib, &graceful_notifications, later));
         assert_eq!(rib.stale_count(None), 2);
+        // ...but the first failure still bounds how long: the stale time is
+        // not restarted, so a flapping peer cannot keep rules forever
+        r.session_established(&mut rib, &both(true));
+        assert_eq!(r.deadline(), Some(now + STALE_TIME));
+        assert!(r.expire(&mut rib, now + STALE_TIME));
+        assert!(rib.is_empty());
+    }
+
+    #[test]
+    fn test_stale_bound_restarts_once_nothing_is_stale() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(100);
+        let mut rib = rib_with(&[(Afi::Ipv4, 80)]);
+        let mut r = retention();
+        r.session_ended(&mut rib, &down(both(true), true), now);
+        r.session_established(&mut rib, &both(true));
+        announce(&mut rib, Afi::Ipv4, 80);
+        r.end_of_rib(&mut rib, Afi::Ipv4);
+        assert_eq!(r.deadline(), None);
+
+        // A later, unrelated failure gets a full stale time of its own
+        let slow = peer(4095, &[(Afi::Ipv4, true)]);
+        r.session_ended(&mut rib, &down(slow, true), later);
+        assert_eq!(r.deadline(), Some(later + STALE_TIME));
     }
 
     #[test]

@@ -57,7 +57,7 @@ impl Default for PathContext {
 /// UPDATE message builder
 pub struct UpdateBuilder {
     context: PathContext,
-    announces: Vec<(FlowSpecNlri, TrafficAction)>,
+    announces: Vec<(FlowSpecNlri, Vec<TrafficAction>)>,
     withdraws: Vec<FlowSpecNlri>,
 }
 
@@ -74,9 +74,9 @@ impl UpdateBuilder {
         }
     }
 
-    /// Add a FlowSpec announcement with traffic action
-    pub fn announce(&mut self, nlri: FlowSpecNlri, action: TrafficAction) {
-        self.announces.push((nlri, action));
+    /// Add a FlowSpec announcement with its traffic actions
+    pub fn announce(&mut self, nlri: FlowSpecNlri, actions: Vec<TrafficAction>) {
+        self.announces.push((nlri, actions));
     }
 
     /// Add a FlowSpec withdrawal
@@ -94,9 +94,14 @@ impl UpdateBuilder {
         // Build path attributes
         let mut path_attrs = Vec::new();
 
-        // For announcements, we need: ORIGIN, AS_PATH, LOCAL_PREF (iBGP only),
-        // MP_REACH_NLRI, EXTENDED_COMMUNITIES
+        // For announcements: MP_REACH_NLRI, ORIGIN, AS_PATH, LOCAL_PREF (iBGP
+        // only), EXTENDED_COMMUNITIES. MP_REACH_NLRI goes first so that a
+        // receiver that finds a later attribute malformed already knows
+        // which routes the UPDATE is about (RFC 7606 Section 5.1).
         if !self.announces.is_empty() {
+            let nlris: Vec<&FlowSpecNlri> = self.announces.iter().map(|(n, _)| n).collect();
+            path_attrs.extend(build_mp_reach_nlri(&nlris));
+
             path_attrs.extend(build_origin_attr());
             path_attrs.extend(build_as_path_attrs(&self.context));
             if !self.context.ebgp {
@@ -104,10 +109,8 @@ impl UpdateBuilder {
                 path_attrs.extend(build_local_pref_attr());
             }
 
-            let nlris: Vec<&FlowSpecNlri> = self.announces.iter().map(|(n, _)| n).collect();
-            path_attrs.extend(build_mp_reach_nlri(&nlris));
-
-            let actions: Vec<&TrafficAction> = self.announces.iter().map(|(_, a)| a).collect();
+            let actions: Vec<&TrafficAction> =
+                self.announces.iter().flat_map(|(_, a)| a).collect();
             path_attrs.extend(build_extended_communities(&actions));
         }
 
@@ -561,7 +564,7 @@ mod tests {
         };
 
         let mut builder = UpdateBuilder::new();
-        builder.announce(nlri, action);
+        builder.announce(nlri, vec![action]);
         let bytes = builder.build();
 
         // Should have: withdrawn_len(2) + attr_len(2) + attrs(variable)
@@ -592,11 +595,23 @@ mod tests {
         use crate::bgp::command::parse_command;
         let cmd = parse_command("announce flowspec destination-port =80 then discard").unwrap();
         let mut builder = UpdateBuilder::with_context(context);
-        builder.announce(cmd.flowspec, cmd.action.unwrap());
+        builder.announce(cmd.flowspec, cmd.actions);
         let body = builder.build();
         let attr_len = u16::from_be_bytes([body[2], body[3]]) as usize;
         assert_eq!(body.len(), 4 + attr_len);
         crate::bgp::attributes::parse_path_attributes(&body[4..]).unwrap()
+    }
+
+    #[test]
+    fn test_mp_reach_nlri_is_the_first_attribute() {
+        use crate::bgp::attributes::PathAttribute;
+        for context in [
+            PathContext::default(),
+            PathContext { local_as: 4_200_000_001, ebgp: true, peer_four_octet_as: false },
+        ] {
+            let attrs = announce_attrs(context);
+            assert!(matches!(attrs[0], PathAttribute::MpReachNlri(_)));
+        }
     }
 
     #[test]
@@ -700,7 +715,7 @@ mod tests {
         let cmd = parse_command("announce flowspec destination-port =80 protocol =tcp then discard").unwrap();
 
         let mut builder = UpdateBuilder::new();
-        builder.announce(cmd.flowspec, cmd.action.unwrap());
+        builder.announce(cmd.flowspec, cmd.actions);
         let bytes = builder.build();
 
         eprintln!("Full UPDATE bytes ({} bytes): {:02X?}", bytes.len(), bytes);
