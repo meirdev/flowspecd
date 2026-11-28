@@ -137,3 +137,12 @@ The daemon owns the table `inet flowspec` and recreates it on startup. Do not pu
 ```bash
 nft list table inet flowspec
 ```
+
+## Testing
+
+```bash
+make test       # unit tests, no privileges needed
+make test-xdp   # XDP program tests, needs root
+```
+
+`make test-xdp` loads the XDP program and runs it in the kernel on crafted packets with `BPF_PROG_TEST_RUN`; no network interface is involved. It checks every match field, the actions and the counters, and compares the kernel's verdict with an independent reference matcher on 24,000 random rule and packet combinations. It also prints the per-packet cost of scanning 0 to 512 rules.

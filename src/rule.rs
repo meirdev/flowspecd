@@ -142,7 +142,7 @@ impl RangeSet {
     }
 
     #[cfg(test)]
-    fn contains(&self, value: u32) -> bool {
+    pub(crate) fn contains(&self, value: u32) -> bool {
         self.0.iter().any(|&(lo, hi)| (lo..=hi).contains(&value))
     }
 }
