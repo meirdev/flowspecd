@@ -3,8 +3,11 @@
 //! ```text
 //! announce flowspec source 10.0.0.0/24 destination-port =80 protocol =tcp then discard
 //! withdraw flowspec source 10.0.0.0/24 destination-port =80 protocol =tcp
+//! refresh
 //! shutdown
 //! ```
+//!
+//! `refresh` asks the peer to send its FlowSpec routes again.
 //!
 //! Numeric fields (`protocol`, `port`, `destination-port`, `source-port`,
 //! `icmp-type`, `icmp-code`, `packet-length`, `dscp`, `flow-label`) take one
@@ -51,6 +54,8 @@ pub enum PipeCommand {
     FlowSpec(Command),
     /// Graceful shutdown - sends NOTIFICATION and closes session
     Shutdown,
+    /// Ask the peer to send its FlowSpec routes again (ROUTE-REFRESH)
+    Refresh,
 }
 
 /// Command operation type
@@ -202,6 +207,7 @@ pub fn parse_pipe_command(line: &str) -> Result<PipeCommand, ParseError> {
 
     match line.split_whitespace().next().map(str::to_lowercase).as_deref() {
         Some("shutdown") | Some("stop") => Ok(PipeCommand::Shutdown),
+        Some("refresh") => Ok(PipeCommand::Refresh),
         _ => parse_command(line).map(PipeCommand::FlowSpec),
     }
 }
@@ -1098,6 +1104,7 @@ mod tests {
         for line in ["shutdown", "stop", "SHUTDOWN"] {
             assert!(matches!(parse_pipe_command(line).unwrap(), PipeCommand::Shutdown));
         }
+        assert!(matches!(parse_pipe_command("refresh").unwrap(), PipeCommand::Refresh));
         assert!(matches!(
             parse_pipe_command("announce flowspec destination-port =80 then discard").unwrap(),
             PipeCommand::FlowSpec(cmd) if cmd.operation == Operation::Announce

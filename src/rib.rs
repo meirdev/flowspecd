@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 
 use crate::bgp::flowspec::{precedence, FlowSpecNlri};
+use crate::bgp::Afi;
 use crate::rule::Rule;
 
 /// How an announcement changed the table
@@ -24,9 +25,19 @@ impl RibChange {
     }
 }
 
+/// An installed rule and whether its route is waiting to be confirmed
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Entry {
+    rule: Rule,
+    /// Graceful Restart: the session that announced the route is gone and
+    /// the route has not been announced again since. A stale rule filters
+    /// exactly like any other (RFC 4724 Section 4.2).
+    stale: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Rib {
-    routes: HashMap<FlowSpecNlri, Rule>,
+    routes: HashMap<FlowSpecNlri, Entry>,
 }
 
 impl Rib {
@@ -37,11 +48,21 @@ impl Rib {
     /// Record an announcement. `rule` is `None` when the route could not be
     /// compiled; it then replaces any earlier rule for the NLRI with nothing,
     /// so a stale rule never outlives the route that superseded it.
+    ///
+    /// An announcement always makes the route current again, even when it
+    /// repeats a stale one and changes nothing in the data plane.
     pub fn announce(&mut self, nlri: &FlowSpecNlri, rule: Option<Rule>) -> RibChange {
         let previous = match &rule {
-            Some(rule) => self.routes.insert(nlri.clone(), rule.clone()),
+            Some(rule) => self.routes.insert(
+                nlri.clone(),
+                Entry {
+                    rule: rule.clone(),
+                    stale: false,
+                },
+            ),
             None => self.routes.remove(nlri),
-        };
+        }
+        .map(|entry| entry.rule);
 
         if previous == rule {
             return RibChange::default();
@@ -54,7 +75,7 @@ impl Rib {
 
     /// Record a withdrawal, returning the rule to remove if one was installed
     pub fn withdraw(&mut self, nlri: &FlowSpecNlri) -> Option<Rule> {
-        self.routes.remove(nlri)
+        self.routes.remove(nlri).map(|entry| entry.rule)
     }
 
     pub fn len(&self) -> usize {
@@ -74,12 +95,43 @@ impl Rib {
         self.routes.clear();
     }
 
+    /// Mark the routes of the families `keep` accepts as stale and forget
+    /// the routes of all other families. Returns how many were removed.
+    pub fn mark_stale(&mut self, keep: impl Fn(Afi) -> bool) -> usize {
+        let before = self.routes.len();
+        self.routes.retain(|nlri, _| keep(nlri.afi));
+        for entry in self.routes.values_mut() {
+            entry.stale = true;
+        }
+        before - self.routes.len()
+    }
+
+    /// Forget the stale routes of the families `remove` accepts. Returns
+    /// how many there were.
+    pub fn remove_stale(&mut self, remove: impl Fn(Afi) -> bool) -> usize {
+        let before = self.routes.len();
+        self.routes
+            .retain(|nlri, entry| !(entry.stale && remove(nlri.afi)));
+        before - self.routes.len()
+    }
+
+    /// Number of stale routes, optionally of one family only
+    pub fn stale_count(&self, afi: Option<Afi>) -> usize {
+        self.routes
+            .iter()
+            .filter(|(nlri, entry)| entry.stale && afi.is_none_or(|afi| nlri.afi == afi))
+            .count()
+    }
+
     /// All rules in evaluation order: the first one that matches a packet
     /// decides (RFC 8955 Section 5.1)
     pub fn ordered(&self) -> Vec<Rule> {
-        let mut routes: Vec<(&FlowSpecNlri, &Rule)> = self.routes.iter().collect();
+        let mut routes: Vec<(&FlowSpecNlri, &Entry)> = self.routes.iter().collect();
         routes.sort_by(|a, b| precedence(a.0, b.0));
-        routes.into_iter().map(|(_, rule)| rule.clone()).collect()
+        routes
+            .into_iter()
+            .map(|(_, entry)| entry.rule.clone())
+            .collect()
     }
 }
 
@@ -87,7 +139,6 @@ impl Rib {
 mod tests {
     use super::*;
     use crate::bgp::flowspec::{Component, NumericMatch, NumericOp};
-    use crate::bgp::Afi;
     use crate::rule::Verdict;
 
     const DISCARD: [u8; 8] = [0x80, 0x06, 0, 0, 0, 0, 0, 0];
@@ -175,6 +226,82 @@ mod tests {
         let ids: Vec<_> = rib.ordered().iter().map(|r| r.id).collect();
         let id = |n: &FlowSpecNlri| Rule::compile(n, &DISCARD).unwrap().id;
         assert_eq!(ids, vec![id(&host), id(&net), id(&nlri(80))]);
+    }
+
+    fn nlri6(port: u64) -> FlowSpecNlri {
+        FlowSpecNlri {
+            afi: Afi::Ipv6,
+            ..nlri(port)
+        }
+    }
+
+    fn add(rib: &mut Rib, n: &FlowSpecNlri) {
+        rib.announce(n, Some(Rule::compile(n, &DISCARD).unwrap()));
+    }
+
+    #[test]
+    fn test_stale_routes_still_filter_until_removed() {
+        let mut rib = Rib::new();
+        add(&mut rib, &nlri(80));
+        add(&mut rib, &nlri(443));
+        assert_eq!(rib.mark_stale(|_| true), 0);
+
+        // Stale rules stay in the ruleset
+        assert_eq!(rib.stale_count(None), 2);
+        assert_eq!(rib.ordered().len(), 2);
+
+        assert_eq!(rib.remove_stale(|_| true), 2);
+        assert!(rib.is_empty());
+    }
+
+    #[test]
+    fn test_reannouncing_refreshes_a_stale_route() {
+        let mut rib = Rib::new();
+        add(&mut rib, &nlri(80));
+        add(&mut rib, &nlri(443));
+        rib.mark_stale(|_| true);
+
+        // The identical route again: nothing to change in the data plane,
+        // but the route is current again
+        assert!(rib.announce(&nlri(80), rule(80, &DISCARD)).is_noop());
+        assert_eq!(rib.stale_count(None), 1);
+
+        // End of the peer's initial update: what was not repeated goes
+        assert_eq!(rib.remove_stale(|_| true), 1);
+        assert!(rib.contains(&nlri(80)));
+        assert!(!rib.contains(&nlri(443)));
+    }
+
+    #[test]
+    fn test_stale_handling_is_per_family() {
+        let mut rib = Rib::new();
+        add(&mut rib, &nlri(80));
+        add(&mut rib, &nlri6(80));
+        add(&mut rib, &nlri6(443));
+
+        // Only IPv6 is retained; the IPv4 route goes at once
+        assert_eq!(rib.mark_stale(|afi| afi == Afi::Ipv6), 1);
+        assert_eq!(rib.len(), 2);
+        assert_eq!(rib.stale_count(Some(Afi::Ipv6)), 2);
+        assert_eq!(rib.stale_count(Some(Afi::Ipv4)), 0);
+
+        // Removing IPv4 stale routes touches nothing
+        assert_eq!(rib.remove_stale(|afi| afi == Afi::Ipv4), 0);
+        assert_eq!(rib.remove_stale(|afi| afi == Afi::Ipv6), 2);
+        assert!(rib.is_empty());
+    }
+
+    #[test]
+    fn test_new_routes_are_not_stale() {
+        let mut rib = Rib::new();
+        add(&mut rib, &nlri(80));
+        rib.mark_stale(|_| true);
+        add(&mut rib, &nlri(443));
+        // A withdrawal of a stale route removes it like any other
+        assert!(rib.withdraw(&nlri(80)).is_some());
+        assert_eq!(rib.stale_count(None), 0);
+        assert_eq!(rib.remove_stale(|_| true), 0);
+        assert_eq!(rib.len(), 1);
     }
 
     #[test]

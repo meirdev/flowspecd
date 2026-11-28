@@ -1,5 +1,6 @@
 mod backend;
 mod bgp;
+mod graceful;
 mod metrics;
 mod rib;
 mod rule;
@@ -15,6 +16,7 @@ use bgp::session::extract_flowspec;
 use bgp::session::extract_flowspec_withdrawals;
 use bgp::{Afi, Safi, Update};
 use clap::Parser;
+use graceful::Retention;
 use rib::Rib;
 use rule::Rule;
 use std::error::Error;
@@ -94,6 +96,17 @@ struct Args {
     /// Seconds to wait before starting a new session after one ends
     #[arg(long, default_value_t = 5)]
     restart_delay: u64,
+
+    /// Graceful Restart: the Restart Time in seconds advertised to the
+    /// peer. With Graceful Restart on, the peer's rules stay installed
+    /// while a lost session is re-established. 0 turns it off.
+    #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u16).range(0..=4095))]
+    graceful_restart_time: u16,
+
+    /// Graceful Restart: the longest that rules of a lost session are
+    /// kept, in seconds, whatever Restart Time the peer advertised
+    #[arg(long, default_value_t = 180)]
+    stale_time: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -225,14 +238,13 @@ async fn drive(fsm: &mut Fsm, event: FsmEvent) -> Result<(), bgp::fsm::FsmError>
     Ok(())
 }
 
-/// Remove every installed rule. Returns false if the backend refused, in
-/// which case the caller should try again later.
-fn flush_rules<B: Backend + ?Sized>(rib: &mut Rib, backend: &mut B) -> bool {
-    rib.clear();
-    match backend.commit(&[]) {
+/// Make the backend enforce exactly the rules in the table. Returns false
+/// if the backend refused, in which case the caller should try again later.
+fn commit_rules<B: Backend + ?Sized>(rib: &Rib, backend: &mut B) -> bool {
+    match backend.commit(&rib.ordered()) {
         Ok(()) => true,
         Err(e) => {
-            error!("Failed to remove installed rules: {}", e);
+            error!("Failed to update the installed rules: {}", e);
             false
         }
     }
@@ -268,6 +280,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     config.peer_as = args.peer_as;
     config.connect_retry_time = Duration::from_secs(args.connect_retry);
+    config.graceful_restart_time = (args.graceful_restart_time > 0).then_some(args.graceful_restart_time);
 
     let mut fsm = Fsm::new(config);
 
@@ -287,7 +300,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // Whatever ended the daemon, do not leave filtering behind that nothing
     // is maintaining any more
     info!("Removing installed rules");
-    flush_rules(&mut rib, backend.as_mut());
+    rib.clear();
+    commit_rules(&rib, backend.as_mut());
     if let Some(ref pipe_path) = args.pipe {
         let _ = std::fs::remove_file(pipe_path);
     }
@@ -305,9 +319,11 @@ async fn shutdown_signal(sigint: &mut Signal, sigterm: &mut Signal) {
 
 /// Run BGP sessions one after another until told to stop.
 ///
-/// A session that ends for any reason takes its rules with it (the routes
-/// are gone, RFC 4271 Section 8.2.2), and a new one is started after
-/// `--restart-delay`. Returns on SIGINT/SIGTERM or a `shutdown` command.
+/// When a session ends, the rules learned from it are removed (the routes
+/// are gone, RFC 4271 Section 8.2.2) unless Graceful Restart applies, in
+/// which case they stay installed while the peer reconnects (see
+/// [`Retention`]). A new session is started after `--restart-delay`.
+/// Returns on SIGINT/SIGTERM or a `shutdown` command.
 async fn run<B: Backend + ?Sized>(
     args: &Args,
     fsm: &mut Fsm,
@@ -323,10 +339,14 @@ async fn run<B: Backend + ?Sized>(
         FsmEvent::ManualStartWithPassiveTcp
     };
     let restart_delay = Duration::from_secs(args.restart_delay);
+    let mut retention = Retention::new(
+        args.graceful_restart_time > 0,
+        Duration::from_secs(args.stale_time),
+    );
 
     let mut first_start = true;
-    // True while rules of an ended session could not be removed
-    let mut flush_pending = false;
+    // True while the backend is behind the rule table after a failed commit
+    let mut commit_pending = false;
 
     loop {
         if let Err(e) = drive(fsm, start_event.clone()).await {
@@ -344,6 +364,12 @@ async fn run<B: Backend + ?Sized>(
         }
 
         while fsm.state() != FsmState::Idle {
+            if commit_pending {
+                commit_pending = !commit_rules(rib, backend);
+            }
+            // The FSM hands control back when the stale timer is due
+            fsm.set_wakeup(retention.deadline());
+
             let result = tokio::select! {
                 _ = shutdown_signal(&mut sigint, &mut sigterm) => {
                     info!("Signal received, shutting down");
@@ -355,7 +381,9 @@ async fn run<B: Backend + ?Sized>(
             };
 
             match result {
-                Ok(FsmAction::ProcessUpdate(update)) => handle_update(&update, rib, backend),
+                Ok(FsmAction::ProcessUpdate(update)) => {
+                    commit_pending |= !handle_update(&update, rib, backend, &mut retention);
+                }
                 Ok(FsmAction::SessionEstablished) => {
                     if let Some(peer) = fsm.peer_open() {
                         let kind = if peer.asn() == args.my_as { "iBGP" } else { "eBGP" };
@@ -367,6 +395,32 @@ async fn run<B: Backend + ?Sized>(
                             if !caps.supports(afi, Safi::FlowSpec) {
                                 warn!("  Peer did not negotiate {} FlowSpec", name);
                             }
+                        }
+                        match &caps.graceful_restart {
+                            Some(gr) => info!(
+                                "  Peer does Graceful Restart: restart time {} s{}",
+                                gr.restart_time,
+                                if gr.restarted { ", it has restarted" } else { "" }
+                            ),
+                            None => info!("  Peer does not do Graceful Restart"),
+                        }
+
+                        // Rules kept from the previous session survive only
+                        // if the peer says its state for them was preserved
+                        let stale = rib.stale_count(None);
+                        if retention.session_established(rib, &caps) {
+                            info!(
+                                "  Removing {} of {} retained rules: the peer did not preserve them",
+                                stale - rib.stale_count(None),
+                                stale
+                            );
+                            commit_pending |= !commit_rules(rib, backend);
+                        }
+                        if rib.stale_count(None) > 0 {
+                            info!(
+                                "  {} retained rules wait for the peer to announce them again",
+                                rib.stale_count(None)
+                            );
                         }
                     }
                     if let Some(hold_time) = fsm.negotiated_hold_time() {
@@ -380,6 +434,9 @@ async fn run<B: Backend + ?Sized>(
                 Ok(FsmAction::PeerNotification(notification)) => {
                     info!("Peer sent NOTIFICATION: {}", notification);
                 }
+                Ok(FsmAction::Wakeup) => {
+                    commit_pending |= !expire_retained(&mut retention, rib, backend);
+                }
                 Ok(_) => {
                     // Other actions handled internally
                 }
@@ -392,12 +449,23 @@ async fn run<B: Backend + ?Sized>(
             }
         }
 
-        if !rib.is_empty() {
-            info!("Session ended, removing {} rules", rib.len());
-            flush_pending = true;
+        // The session is over: remove its rules, or keep them as stale
+        let down = fsm.take_session_down();
+        let before = rib.len();
+        let changed = retention.session_ended(rib, down.as_ref(), tokio::time::Instant::now());
+        if rib.is_empty() {
+            if before > 0 {
+                info!("Session ended, removing {} rules", before);
+            }
+        } else {
+            info!(
+                "Session ended, keeping {} rules while the peer restarts ({} removed)",
+                rib.len(),
+                before - rib.len()
+            );
         }
-        if flush_pending {
-            flush_pending = !flush_rules(rib, backend);
+        if changed || commit_pending {
+            commit_pending = !commit_rules(rib, backend);
         }
 
         if fsm.shutdown_requested() {
@@ -405,19 +473,60 @@ async fn run<B: Backend + ?Sized>(
             return Ok(());
         }
 
+        // Wait before the next session, unless the peer has already
+        // connected. The stale timer keeps running meanwhile.
+        if fsm.has_pending_connection() {
+            continue;
+        }
         info!("Session ended, restarting in {} seconds", args.restart_delay);
-        tokio::select! {
-            _ = shutdown_signal(&mut sigint, &mut sigterm) => {
-                info!("Signal received, shutting down");
-                return Ok(());
+        let restart_at = tokio::time::Instant::now() + restart_delay;
+        loop {
+            let stale_deadline = retention.deadline();
+            tokio::select! {
+                _ = shutdown_signal(&mut sigint, &mut sigterm) => {
+                    info!("Signal received, shutting down");
+                    return Ok(());
+                }
+                _ = tokio::time::sleep_until(restart_at) => break,
+                _ = async {
+                    match stale_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    commit_pending |= !expire_retained(&mut retention, rib, backend);
+                }
             }
-            _ = tokio::time::sleep(restart_delay) => {}
         }
     }
 }
 
-/// Handle received UPDATE message
-fn handle_update<B: Backend + ?Sized>(update: &Update, rib: &mut Rib, backend: &mut B) {
+/// Remove retained rules whose time is up. Returns false if the backend
+/// could not be updated.
+fn expire_retained<B: Backend + ?Sized>(
+    retention: &mut Retention,
+    rib: &mut Rib,
+    backend: &mut B,
+) -> bool {
+    let before = rib.len();
+    if !retention.expire(rib, tokio::time::Instant::now()) {
+        return true;
+    }
+    warn!(
+        "The peer did not confirm {} retained rules in time; removing them",
+        before - rib.len()
+    );
+    commit_rules(rib, backend)
+}
+
+/// Handle a received UPDATE message. Returns false if the rule table
+/// changed but the backend could not be updated.
+fn handle_update<B: Backend + ?Sized>(
+    update: &Update,
+    rib: &mut Rib,
+    backend: &mut B,
+    retention: &mut Retention,
+) -> bool {
     info!("Received UPDATE");
     let parsed = update.parse_attributes().and_then(|attrs| {
         let announced = extract_flowspec(&attrs)?;
@@ -431,8 +540,20 @@ fn handle_update<B: Backend + ?Sized>(update: &Update, rib: &mut Rib, backend: &
         Ok(parsed) => parsed,
         Err(e) => {
             warn!("  Ignoring UPDATE, parse error: {}", e);
-            return;
+            return true;
         }
+    };
+
+    // End-of-RIB: an UPDATE holding nothing but an MP_UNREACH_NLRI with no
+    // routes (RFC 4724 Section 2). The peer has finished its initial update
+    // for that family, so rules it has not announced again are gone.
+    let end_of_rib = match attrs.as_slice() {
+        [PathAttribute::MpUnreachNlri(unreach)]
+            if unreach.is_flowspec() && unreach.withdrawn.is_empty() =>
+        {
+            Some(unreach.afi)
+        }
+        _ => None,
     };
 
     for reason in announced.malformed.iter().chain(&withdrawn.malformed) {
@@ -441,6 +562,15 @@ fn handle_update<B: Backend + ?Sized>(update: &Update, rib: &mut Rib, backend: &
     let (announced, withdrawn) = (announced.nlris, withdrawn.nlris);
 
     let mut changed = false;
+
+    if let Some(afi) = end_of_rib {
+        let stale = rib.stale_count(Some(afi));
+        info!("  End-of-RIB for {:?} FlowSpec", afi);
+        if retention.end_of_rib(rib, afi) {
+            info!("  Removing {} retained rules the peer did not announce again", stale);
+            changed = true;
+        }
+    }
 
     for nlri in &withdrawn {
         info!("  FlowSpec WITHDRAW: {}", nlri);
@@ -503,12 +633,18 @@ fn handle_update<B: Backend + ?Sized>(update: &Update, rib: &mut Rib, backend: &
 
     if !changed {
         info!("  No change");
-        return;
+        return true;
     }
 
     match backend.commit(&rib.ordered()) {
-        Ok(()) => info!("  Committed {} rules", rib.len()),
-        // The rule table stays as the desired state; the next commit retries
-        Err(e) => error!("  Commit failed, installed rules are unchanged: {}", e),
+        Ok(()) => {
+            info!("  Committed {} rules", rib.len());
+            true
+        }
+        // The rule table stays as the desired state; the caller retries
+        Err(e) => {
+            error!("  Commit failed, installed rules are unchanged: {}", e);
+            false
+        }
     }
 }

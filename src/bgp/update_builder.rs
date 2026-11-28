@@ -135,6 +135,18 @@ impl Default for UpdateBuilder {
     }
 }
 
+/// Body of the End-of-RIB marker for a FlowSpec family: an UPDATE holding
+/// only an MP_UNREACH_NLRI with no withdrawn routes (RFC 4724 Section 2)
+pub fn end_of_rib(afi: Afi) -> Vec<u8> {
+    let [afi_hi, afi_lo] = (afi as u16).to_be_bytes();
+    vec![
+        0x00, 0x00, // no withdrawn routes
+        0x00, 0x06, // path attribute length
+        0x80, ATTR_MP_UNREACH_NLRI, 0x03, // optional, three octets
+        afi_hi, afi_lo, SAFI_FLOWSPEC,
+    ]
+}
+
 /// Build ORIGIN attribute (IGP = 0)
 fn build_origin_attr() -> Vec<u8> {
     vec![
@@ -631,6 +643,22 @@ mod tests {
             type_code: 17,
             data: vec![2, 1, 0xFA, 0x56, 0xEA, 0x01],
         }));
+    }
+
+    #[test]
+    fn test_end_of_rib_marker() {
+        use crate::bgp::attributes::{parse_path_attributes, PathAttribute};
+        use crate::bgp::Safi;
+
+        let body = end_of_rib(Afi::Ipv6);
+        assert_eq!(&body[..4], &[0, 0, 0, 6]);
+        let attrs = parse_path_attributes(&body[4..]).unwrap();
+        assert_eq!(attrs.len(), 1);
+        let PathAttribute::MpUnreachNlri(unreach) = &attrs[0] else {
+            panic!("expected MP_UNREACH_NLRI");
+        };
+        assert_eq!((unreach.afi, unreach.safi), (Afi::Ipv6, Safi::FlowSpec));
+        assert!(unreach.withdrawn.is_empty());
     }
 
     #[test]
