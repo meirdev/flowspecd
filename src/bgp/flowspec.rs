@@ -1,8 +1,8 @@
 use deku::prelude::*;
 
-use super::Prefix;
+use super::{Afi, Prefix, IPV6_MAX_PREFIX_LEN};
 
-/// FlowSpec component types (RFC 8955 Section 4)
+/// FlowSpec component types (RFC 8955 Section 4, RFC 8956 Section 3)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, DekuRead, DekuWrite)]
 #[deku(id_type = "u8")]
 #[repr(u8)]
@@ -19,11 +19,13 @@ pub enum ComponentType {
     PacketLength = 10,
     Dscp = 11,
     Fragment = 12,
+    /// IPv6 only (RFC 8956 Section 3.7)
+    FlowLabel = 13,
 }
 
 /// Numeric operator for value comparisons
 /// Numeric operator for value comparisons (1 byte)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, DekuRead, DekuWrite)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, DekuRead, DekuWrite)]
 pub struct NumericOp {
     #[deku(bits = "1")]
     pub end: bool,
@@ -42,7 +44,7 @@ pub struct NumericOp {
 }
 
 /// Bitmask operator for flag matching (1 byte)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, DekuRead, DekuWrite)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, DekuRead, DekuWrite)]
 pub struct BitmaskOp {
     #[deku(bits = "1")]
     pub end: bool,
@@ -83,7 +85,7 @@ impl Operator for BitmaskOp {
 }
 
 /// A match entry (operator + value)
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Match<Op> {
     pub op: Op,
     pub value: u64,
@@ -92,11 +94,52 @@ pub struct Match<Op> {
 pub type NumericMatch = Match<NumericOp>;
 pub type BitmaskMatch = Match<BitmaskOp>;
 
+/// IPv6 prefix component (RFC 8956 Section 3.1).
+///
+/// Matches address bits `offset..length`; `pattern` holds those
+/// `length - offset` bits left-aligned and padded to a whole octet.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PrefixV6 {
+    pub length: u8,
+    pub offset: u8,
+    pub pattern: Vec<u8>,
+}
+
+impl PrefixV6 {
+    /// Number of pattern octets on the wire
+    pub fn pattern_len(length: u8, offset: u8) -> usize {
+        ((length - offset) as usize).div_ceil(8)
+    }
+
+    fn read<R: std::io::Read + std::io::Seek>(
+        reader: &mut deku::reader::Reader<R>,
+    ) -> Result<Self, DekuError> {
+        let length = u8::from_reader_with_ctx(reader, ())?;
+        let offset = u8::from_reader_with_ctx(reader, ())?;
+        if length > IPV6_MAX_PREFIX_LEN || offset > length {
+            return Err(DekuError::Parse(
+                format!("IPv6 prefix: invalid length {} / offset {}", length, offset).into(),
+            ));
+        }
+        let mut pattern = vec![0u8; Self::pattern_len(length, offset)];
+        for byte in &mut pattern {
+            *byte = u8::from_reader_with_ctx(reader, ())?;
+        }
+        Ok(Self {
+            length,
+            offset,
+            pattern,
+        })
+    }
+}
+
 /// FlowSpec component
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Component {
     DestinationPrefix(Prefix),
     SourcePrefix(Prefix),
+    DestinationPrefixV6(PrefixV6),
+    SourcePrefixV6(PrefixV6),
     IpProtocol(Vec<NumericMatch>),
     Port(Vec<NumericMatch>),
     DestinationPort(Vec<NumericMatch>),
@@ -107,14 +150,19 @@ pub enum Component {
     PacketLength(Vec<NumericMatch>),
     Dscp(Vec<NumericMatch>),
     Fragment(Vec<BitmaskMatch>),
+    FlowLabel(Vec<NumericMatch>),
 }
 
 impl Component {
     /// Component type code on the wire (RFC 8955 Section 4.2.2)
     pub fn type_code(&self) -> u8 {
         let t = match self {
-            Component::DestinationPrefix(_) => ComponentType::DestinationPrefix,
-            Component::SourcePrefix(_) => ComponentType::SourcePrefix,
+            Component::DestinationPrefix(_) | Component::DestinationPrefixV6(_) => {
+                ComponentType::DestinationPrefix
+            }
+            Component::SourcePrefix(_) | Component::SourcePrefixV6(_) => {
+                ComponentType::SourcePrefix
+            }
             Component::IpProtocol(_) => ComponentType::IpProtocol,
             Component::Port(_) => ComponentType::Port,
             Component::DestinationPort(_) => ComponentType::DestinationPort,
@@ -125,6 +173,7 @@ impl Component {
             Component::PacketLength(_) => ComponentType::PacketLength,
             Component::Dscp(_) => ComponentType::Dscp,
             Component::Fragment(_) => ComponentType::Fragment,
+            Component::FlowLabel(_) => ComponentType::FlowLabel,
         };
         t as u8
     }
@@ -155,36 +204,49 @@ where
     Ok(matches)
 }
 
-/// Parse a single FlowSpec component
+/// Parse a single FlowSpec component of the given address family
 fn parse_component<R: std::io::Read + std::io::Seek>(
     reader: &mut deku::reader::Reader<R>,
+    afi: Afi,
 ) -> Result<Component, DekuError> {
     let component_type = ComponentType::from_reader_with_ctx(reader, ())?;
 
-    match component_type {
-        ComponentType::DestinationPrefix => Ok(Component::DestinationPrefix(
-            Prefix::from_reader_with_ctx(reader, ())?,
-        )),
-        ComponentType::SourcePrefix => Ok(Component::SourcePrefix(Prefix::from_reader_with_ctx(
-            reader,
-            (),
-        )?)),
-        ComponentType::IpProtocol => Ok(Component::IpProtocol(parse_matches(reader)?)),
-        ComponentType::Port => Ok(Component::Port(parse_matches(reader)?)),
-        ComponentType::DestinationPort => Ok(Component::DestinationPort(parse_matches(reader)?)),
-        ComponentType::SourcePort => Ok(Component::SourcePort(parse_matches(reader)?)),
-        ComponentType::IcmpType => Ok(Component::IcmpType(parse_matches(reader)?)),
-        ComponentType::IcmpCode => Ok(Component::IcmpCode(parse_matches(reader)?)),
-        ComponentType::TcpFlags => Ok(Component::TcpFlags(parse_matches(reader)?)),
-        ComponentType::PacketLength => Ok(Component::PacketLength(parse_matches(reader)?)),
-        ComponentType::Dscp => Ok(Component::Dscp(parse_matches(reader)?)),
-        ComponentType::Fragment => Ok(Component::Fragment(parse_matches(reader)?)),
-    }
+    Ok(match (component_type, afi) {
+        (ComponentType::DestinationPrefix, Afi::Ipv4) => {
+            Component::DestinationPrefix(Prefix::from_reader_with_ctx(reader, ())?)
+        }
+        (ComponentType::SourcePrefix, Afi::Ipv4) => {
+            Component::SourcePrefix(Prefix::from_reader_with_ctx(reader, ())?)
+        }
+        (ComponentType::DestinationPrefix, Afi::Ipv6) => {
+            Component::DestinationPrefixV6(PrefixV6::read(reader)?)
+        }
+        (ComponentType::SourcePrefix, Afi::Ipv6) => {
+            Component::SourcePrefixV6(PrefixV6::read(reader)?)
+        }
+        (ComponentType::IpProtocol, _) => Component::IpProtocol(parse_matches(reader)?),
+        (ComponentType::Port, _) => Component::Port(parse_matches(reader)?),
+        (ComponentType::DestinationPort, _) => Component::DestinationPort(parse_matches(reader)?),
+        (ComponentType::SourcePort, _) => Component::SourcePort(parse_matches(reader)?),
+        (ComponentType::IcmpType, _) => Component::IcmpType(parse_matches(reader)?),
+        (ComponentType::IcmpCode, _) => Component::IcmpCode(parse_matches(reader)?),
+        (ComponentType::TcpFlags, _) => Component::TcpFlags(parse_matches(reader)?),
+        (ComponentType::PacketLength, _) => Component::PacketLength(parse_matches(reader)?),
+        (ComponentType::Dscp, _) => Component::Dscp(parse_matches(reader)?),
+        (ComponentType::Fragment, _) => Component::Fragment(parse_matches(reader)?),
+        (ComponentType::FlowLabel, Afi::Ipv6) => Component::FlowLabel(parse_matches(reader)?),
+        (ComponentType::FlowLabel, Afi::Ipv4) => {
+            return Err(DekuError::Parse(
+                "FlowSpec NLRI: flow label component in IPv4 NLRI".into(),
+            ))
+        }
+    })
 }
 
-/// FlowSpec NLRI
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// FlowSpec NLRI for one address family (IPv4: RFC 8955, IPv6: RFC 8956)
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FlowSpecNlri {
+    pub afi: Afi,
     pub components: Vec<Component>,
 }
 
@@ -193,7 +255,7 @@ impl FlowSpecNlri {
     ///
     /// Returns the NLRI and the number of bytes it occupied, so callers can
     /// walk a list of NLRIs without recomputing the length encoding.
-    pub fn parse(data: &[u8]) -> Result<(Self, usize), DekuError> {
+    pub fn parse(data: &[u8], afi: Afi) -> Result<(Self, usize), DekuError> {
         let first = *data
             .first()
             .ok_or_else(|| DekuError::Parse("FlowSpec NLRI: missing length".into()))?;
@@ -220,21 +282,21 @@ impl FlowSpecNlri {
             )
         })?;
 
-        Ok((Self::parse_components(body)?, end))
+        Ok((Self::parse_components(body, afi)?, end))
     }
 
     /// Parse a sequence of length-prefixed FlowSpec NLRIs filling `data`.
-    pub fn parse_list(mut data: &[u8]) -> Result<Vec<Self>, DekuError> {
+    pub fn parse_list(mut data: &[u8], afi: Afi) -> Result<Vec<Self>, DekuError> {
         let mut nlris = Vec::new();
         while !data.is_empty() {
-            let (nlri, used) = Self::parse(data)?;
+            let (nlri, used) = Self::parse(data, afi)?;
             nlris.push(nlri);
             data = &data[used..];
         }
         Ok(nlris)
     }
 
-    fn parse_components(data: &[u8]) -> Result<Self, DekuError> {
+    fn parse_components(data: &[u8], afi: Afi) -> Result<Self, DekuError> {
         // An NLRI with no components would match all traffic
         if data.is_empty() {
             return Err(DekuError::Parse("FlowSpec NLRI: no components".into()));
@@ -246,7 +308,7 @@ impl FlowSpecNlri {
         let len = data.len();
 
         while reader.bits_read / 8 < len {
-            let component = parse_component(&mut reader)?;
+            let component = parse_component(&mut reader, afi)?;
 
             // Components must appear in strictly increasing type order,
             // each type at most once (RFC 8955 Section 4.2)
@@ -265,7 +327,7 @@ impl FlowSpecNlri {
             components.push(component);
         }
 
-        Ok(Self { components })
+        Ok(Self { afi, components })
     }
 }
 
@@ -330,6 +392,66 @@ pub enum TrafficAction {
 mod tests {
     use super::*;
 
+    fn parse4(data: &[u8]) -> Result<(FlowSpecNlri, usize), DekuError> {
+        FlowSpecNlri::parse(data, Afi::Ipv4)
+    }
+
+    fn parse6(data: &[u8]) -> Result<(FlowSpecNlri, usize), DekuError> {
+        FlowSpecNlri::parse(data, Afi::Ipv6)
+    }
+
+    #[test]
+    fn test_flowspec_ipv6_prefix() {
+        // dest 2001:db8::/32, offset 0
+        let (nlri, _) = parse6(&[0x07, 0x01, 0x20, 0x00, 0x20, 0x01, 0x0d, 0xb8]).unwrap();
+        assert_eq!(nlri.afi, Afi::Ipv6);
+        assert_eq!(
+            nlri.components[0],
+            Component::DestinationPrefixV6(PrefixV6 {
+                length: 32,
+                offset: 0,
+                pattern: vec![0x20, 0x01, 0x0d, 0xb8],
+            })
+        );
+
+        // source bits 64..104 (RFC 8956 Section 3.8.2 style): 5 pattern octets
+        let (nlri, _) =
+            parse6(&[0x08, 0x02, 0x68, 0x40, 0x12, 0x34, 0x56, 0x78, 0x9a]).unwrap();
+        assert!(matches!(
+            &nlri.components[0],
+            Component::SourcePrefixV6(p) if p.length == 104 && p.offset == 64 && p.pattern.len() == 5
+        ));
+    }
+
+    #[test]
+    fn test_flowspec_ipv6_malformed() {
+        // Length over 128, offset past length, pattern bytes missing
+        assert!(parse6(&[0x03, 0x01, 0x81, 0x00]).is_err());
+        assert!(parse6(&[0x03, 0x01, 0x20, 0x21]).is_err());
+        assert!(parse6(&[0x05, 0x01, 0x20, 0x00, 0x20, 0x01]).is_err());
+    }
+
+    #[test]
+    fn test_flowspec_flow_label_is_ipv6_only() {
+        // flow label =0x12345 (4-byte value)
+        let data = [0x06, 0x0d, 0xa1, 0x00, 0x01, 0x23, 0x45];
+        let (nlri, _) = parse6(&data).unwrap();
+        assert!(matches!(&nlri.components[0], Component::FlowLabel(m) if m[0].value == 0x12345));
+        assert!(parse4(&data).is_err());
+    }
+
+    #[test]
+    fn test_flowspec_same_bytes_differ_by_family() {
+        // Type 1 in an IPv4 NLRI has no offset byte
+        let data = [0x05, 0x01, 0x18, 0xC0, 0xA8, 0x01];
+        assert!(matches!(
+            parse4(&data).unwrap().0.components[0],
+            Component::DestinationPrefix(_)
+        ));
+        // ...read as IPv6 it is length 24, offset 192: invalid
+        assert!(parse6(&data).is_err());
+    }
+
     #[test]
     fn test_numeric_op_parse() {
         // End bit set, eq=true, 1-byte value
@@ -350,7 +472,7 @@ mod tests {
     fn test_flowspec_dest_prefix() {
         // Length=5, Type=1 (dest), prefixlen=24, prefix=192.168.1
         let data = [0x05, 0x01, 0x18, 0xC0, 0xA8, 0x01];
-        let nlri = FlowSpecNlri::parse(&data).unwrap().0;
+        let nlri = parse4(&data).unwrap().0;
         assert_eq!(nlri.components.len(), 1);
 
         if let Component::DestinationPrefix(prefix) = &nlri.components[0] {
@@ -365,7 +487,7 @@ mod tests {
     fn test_flowspec_dest_port() {
         // Length=3, Type=5 (dest port), op=0x81 (end, eq), value=80
         let data = [0x03, 0x05, 0x81, 0x50];
-        let nlri = FlowSpecNlri::parse(&data).unwrap().0;
+        let nlri = parse4(&data).unwrap().0;
 
         if let Component::DestinationPort(matches) = &nlri.components[0] {
             assert_eq!(matches.len(), 1);
@@ -380,39 +502,39 @@ mod tests {
     fn test_flowspec_parse_reports_consumed() {
         // Two NLRIs back to back
         let data = [0x03, 0x05, 0x81, 0x50, 0x03, 0x06, 0x81, 0x35];
-        let (_, used) = FlowSpecNlri::parse(&data).unwrap();
+        let (_, used) = parse4(&data).unwrap();
         assert_eq!(used, 4);
-        assert_eq!(FlowSpecNlri::parse_list(&data).unwrap().len(), 2);
+        assert_eq!(FlowSpecNlri::parse_list(&data, Afi::Ipv4).unwrap().len(), 2);
     }
 
     #[test]
     fn test_flowspec_malformed_does_not_panic() {
         // Empty input, truncated 2-byte length, length past end of data
-        assert!(FlowSpecNlri::parse(&[]).is_err());
-        assert!(FlowSpecNlri::parse(&[0xf1]).is_err());
-        assert!(FlowSpecNlri::parse(&[0x09, 0x05, 0x81, 0x50]).is_err());
+        assert!(parse4(&[]).is_err());
+        assert!(parse4(&[0xf1]).is_err());
+        assert!(parse4(&[0x09, 0x05, 0x81, 0x50]).is_err());
         // Zero components
-        assert!(FlowSpecNlri::parse(&[0x00]).is_err());
+        assert!(parse4(&[0x00]).is_err());
         // Operator without its value, and a value wider than what is left
-        assert!(FlowSpecNlri::parse(&[0x02, 0x05, 0x81]).is_err());
-        assert!(FlowSpecNlri::parse(&[0x03, 0x05, 0xb1, 0x50]).is_err());
+        assert!(parse4(&[0x02, 0x05, 0x81]).is_err());
+        assert!(parse4(&[0x03, 0x05, 0xb1, 0x50]).is_err());
         // Match list that never sets the end bit
-        assert!(FlowSpecNlri::parse(&[0x03, 0x05, 0x01, 0x50]).is_err());
+        assert!(parse4(&[0x03, 0x05, 0x01, 0x50]).is_err());
         // Unknown component type
-        assert!(FlowSpecNlri::parse(&[0x03, 0x0d, 0x81, 0x50]).is_err());
+        assert!(parse4(&[0x03, 0x0e, 0x81, 0x50]).is_err());
         // Prefix longer than 32 bits, and prefix bytes missing
-        assert!(FlowSpecNlri::parse(&[0x06, 0x01, 0x28, 1, 2, 3, 4]).is_err());
-        assert!(FlowSpecNlri::parse(&[0x03, 0x01, 0x18, 0xC0]).is_err());
+        assert!(parse4(&[0x06, 0x01, 0x28, 1, 2, 3, 4]).is_err());
+        assert!(parse4(&[0x03, 0x01, 0x18, 0xC0]).is_err());
     }
 
     #[test]
     fn test_flowspec_component_order() {
         // dest-port (5) then protocol (3): out of order
-        assert!(FlowSpecNlri::parse(&[0x06, 0x05, 0x81, 0x50, 0x03, 0x81, 0x06]).is_err());
+        assert!(parse4(&[0x06, 0x05, 0x81, 0x50, 0x03, 0x81, 0x06]).is_err());
         // dest-port twice
-        assert!(FlowSpecNlri::parse(&[0x06, 0x05, 0x81, 0x50, 0x05, 0x81, 0x51]).is_err());
+        assert!(parse4(&[0x06, 0x05, 0x81, 0x50, 0x05, 0x81, 0x51]).is_err());
         // protocol (3) then dest-port (5): fine
-        assert!(FlowSpecNlri::parse(&[0x06, 0x03, 0x81, 0x06, 0x05, 0x81, 0x50]).is_ok());
+        assert!(parse4(&[0x06, 0x03, 0x81, 0x06, 0x05, 0x81, 0x50]).is_ok());
     }
 
     #[test]

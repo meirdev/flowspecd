@@ -269,20 +269,21 @@ pub fn start_server(port: u16) {
                 net_rx_errors_gauge.reset();
                 net_tx_errors_gauge.reset();
 
-                // Collect nftables metrics
+                // Collect nftables metrics. One FlowSpec rule can be several
+                // nft rules with the same comment, so sum per label.
                 for m in collect_nft_metrics() {
                     matched_packets_gauge
                         .with_label_values(&[&m.comment])
-                        .set(m.matched_packets as f64);
+                        .add(m.matched_packets as f64);
                     matched_bytes_gauge
                         .with_label_values(&[&m.comment])
-                        .set(m.matched_bytes as f64);
+                        .add(m.matched_bytes as f64);
                     dropped_packets_gauge
                         .with_label_values(&[&m.comment])
-                        .set(m.dropped_packets as f64);
+                        .add(m.dropped_packets as f64);
                     dropped_bytes_gauge
                         .with_label_values(&[&m.comment])
-                        .set(m.dropped_bytes as f64);
+                        .add(m.dropped_bytes as f64);
                 }
 
                 // Collect network interface metrics

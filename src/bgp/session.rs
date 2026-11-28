@@ -252,14 +252,14 @@ impl Session {
     }
 }
 
-/// Extract IPv4 FlowSpec NLRIs from UPDATE path attributes (announcements)
+/// Extract FlowSpec NLRIs from UPDATE path attributes (announcements)
 pub fn extract_flowspec(
     attrs: &[PathAttribute],
 ) -> std::result::Result<Vec<FlowSpecNlri>, DekuError> {
     let mut nlris = Vec::new();
     for attr in attrs {
         if let PathAttribute::MpReachNlri(mp) = attr {
-            if mp.is_ipv4_flowspec() {
+            if mp.is_flowspec() {
                 nlris.extend(mp.parse_flowspec()?);
             }
         }
@@ -267,14 +267,14 @@ pub fn extract_flowspec(
     Ok(nlris)
 }
 
-/// Extract withdrawn IPv4 FlowSpec NLRIs from UPDATE path attributes
+/// Extract withdrawn FlowSpec NLRIs from UPDATE path attributes
 pub fn extract_flowspec_withdrawals(
     attrs: &[PathAttribute],
 ) -> std::result::Result<Vec<FlowSpecNlri>, DekuError> {
     let mut nlris = Vec::new();
     for attr in attrs {
         if let PathAttribute::MpUnreachNlri(mp) = attr {
-            if mp.is_ipv4_flowspec() {
+            if mp.is_flowspec() {
                 nlris.extend(mp.parse_flowspec()?);
             }
         }
@@ -412,7 +412,7 @@ mod tests {
     fn test_extract_flowspec_ignores_other_families() {
         use crate::bgp::attributes::parse_path_attributes;
 
-        // FlowSpec VPN (SAFI 134) is not interpreted as plain IPv4 FlowSpec
+        // FlowSpec VPN (SAFI 134) is not interpreted as plain FlowSpec
         let attrs =
             parse_path_attributes(&[0x80, 0x0E, 0x09, 0x00, 0x01, 0x86, 0x00, 0x00, 0x03, 0x05, 0x81, 0x50])
                 .unwrap();

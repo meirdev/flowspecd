@@ -5,12 +5,13 @@ A BGP FlowSpec daemon that receives FlowSpec rules via BGP and translates them i
 ## Docs
 
 - [Dissemination of Flow Specification Rules](https://datatracker.ietf.org/doc/html/rfc8955)
+- [Dissemination of Flow Specification Rules for IPv6](https://datatracker.ietf.org/doc/html/rfc8956)
 - [A Border Gateway Protocol 4 (BGP-4)](https://datatracker.ietf.org/doc/html/rfc4271)
 
 ## Features
 
 - **BGP FSM**: Full RFC 4271 compliant finite state machine
-- **FlowSpec support**: RFC 5575/8955 IPv4 FlowSpec
+- **FlowSpec support**: IPv4 (RFC 8955) and IPv6 (RFC 8956) FlowSpec
 - **nftables backend**: Translates FlowSpec rules to nftables
 - **Named pipe control**: Inject FlowSpec commands locally via FIFO
 
@@ -48,4 +49,13 @@ echo "withdraw flowspec source 10.0.0.0/24 destination-port =80" > /tmp/flowspec
 
 # Graceful shutdown
 echo "shutdown" > /tmp/flowspec.pipe
+```
+
+IPv6 rules are selected by using an IPv6 prefix or `flow-label`:
+
+```bash
+echo "announce flowspec destination 2001:db8::/32 next-header =icmpv6 then discard" > /tmp/flowspec.pipe
+
+# Match only address bits 64..104 (address/length/offset, RFC 8956 Section 3.1)
+echo "announce flowspec source ::1234:5678:9a00:0/104/64 then discard" > /tmp/flowspec.pipe
 ```

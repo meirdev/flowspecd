@@ -1,18 +1,20 @@
 mod backend;
 mod bgp;
 mod metrics;
+mod rib;
+mod rule;
 
 use backend::nftables::Nftables;
-use backend::{Action, Backend, Rule};
+use backend::Backend;
 use bgp::attributes::PathAttribute;
 use bgp::command::{parse_pipe_command, PipeCommand};
-use bgp::flowspec::TrafficAction;
 use bgp::fsm::{Fsm, FsmAction, FsmConfig, FsmEvent, FsmState};
 use bgp::session::extract_flowspec;
 use bgp::session::extract_flowspec_withdrawals;
 use bgp::Update;
 use clap::Parser;
-use deku::DekuContainerRead;
+use rib::Rib;
+use rule::Rule;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
@@ -207,11 +209,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("FSM started in state: {}", fsm.state());
     println!("Waiting for BGP session...\n");
 
+    // Rules currently installed, keyed by NLRI
+    let mut rib = Rib::new();
+
     // Main FSM event loop
     loop {
         match fsm.run_once().await {
             Ok(FsmAction::ProcessUpdate(update)) => {
-                handle_update(&update, &mut nft, args.dry_run);
+                handle_update(&update, &mut rib, &mut nft, args.dry_run);
             }
             Ok(FsmAction::SessionEstablished) => {
                 if let Some(peer) = fsm.peer_open() {
@@ -252,7 +257,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Handle received UPDATE message
-fn handle_update(update: &Update, nft: &mut Nftables, dry_run: bool) {
+fn handle_update(update: &Update, rib: &mut Rib, nft: &mut Nftables, dry_run: bool) {
     println!("Received UPDATE");
     let parsed = update.parse_attributes().and_then(|attrs| {
         let announced = extract_flowspec(&attrs)?;
@@ -262,7 +267,7 @@ fn handle_update(update: &Update, nft: &mut Nftables, dry_run: bool) {
 
     // The FSM validates UPDATEs before handing them over, so this is a
     // safety net: never act on a partially understood message.
-    let (attrs, flowspecs, withdrawals) = match parsed {
+    let (attrs, announced, withdrawn) = match parsed {
         Ok(parsed) => parsed,
         Err(e) => {
             eprintln!("  Ignoring UPDATE, parse error: {}", e);
@@ -270,84 +275,94 @@ fn handle_update(update: &Update, nft: &mut Nftables, dry_run: bool) {
         }
     };
 
-    // Handle announcements
-    let action = extract_action(&attrs);
+    for nlri in &withdrawn {
+        println!("  FlowSpec WITHDRAW: {:?}", nlri.components);
+        match rib.withdraw(nlri) {
+            Some(rule) => uninstall(&rule, nft, dry_run),
+            None => println!("  No rule installed for this NLRI"),
+        }
+    }
 
-    for fs in &flowspecs {
-        println!("  FlowSpec ADD: {:?}", fs.components);
-        println!("  Action: {:?}", action);
+    // The actions travel in the extended communities shared by every NLRI
+    // announced in this UPDATE
+    let communities: Vec<u8> = attrs
+        .iter()
+        .filter_map(|attr| match attr {
+            PathAttribute::ExtendedCommunities(data) => Some(data.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect();
 
-        let rule = Rule::new(fs, action.clone());
+    for nlri in &announced {
+        println!("  FlowSpec ADD: {:?}", nlri.components);
+        let rule = match Rule::compile(nlri, &communities) {
+            Ok(rule) => {
+                println!("  Rule {}: {:?}", rule.id, rule.action);
+                Some(rule)
+            }
+            Err(e) => {
+                eprintln!("  Not installing: {}", e);
+                None
+            }
+        };
 
-        if dry_run {
-            println!("  [dry-run] {}", nft.command_for_rule(&rule));
-        } else {
-            match nft.apply(&rule) {
-                Ok(()) => println!("  Applied to nftables"),
-                Err(e) => eprintln!("  Failed to apply: {}", e),
+        let change = rib.announce(nlri, rule);
+        if change.is_noop() {
+            println!("  No change");
+            continue;
+        }
+        if let Some(old) = &change.removed {
+            uninstall(old, nft, dry_run);
+        }
+        if let Some(new) = &change.installed {
+            if !install(new, nft, dry_run) {
+                // Keep the table in step with what is really installed
+                rib.withdraw(nlri);
             }
         }
     }
 
-    // Handle withdrawals
-    for fs in &withdrawals {
-        println!("  FlowSpec WITHDRAW: {:?}", fs.components);
+    println!("  Rules installed: {}", rib.len());
+}
 
-        let rule = Rule::new(fs, Action::Drop);
-
-        if dry_run {
-            println!("  [dry-run] {}", nft.command_for_remove(&rule));
-        } else {
-            match nft.remove(&rule) {
-                Ok(()) => println!("  Removed from nftables"),
-                Err(e) => eprintln!("  Failed to remove: {}", e),
+/// Install a rule in the backend; returns false if it could not be installed
+fn install(rule: &Rule, nft: &mut Nftables, dry_run: bool) -> bool {
+    if dry_run {
+        return match nft.commands_for_rule(rule) {
+            Ok(commands) => {
+                for command in commands {
+                    println!("  [dry-run] nft {}", command);
+                }
+                true
             }
+            Err(e) => {
+                eprintln!("  [dry-run] Not installing {}: {}", rule.id, e);
+                false
+            }
+        };
+    }
+
+    match nft.apply(rule) {
+        Ok(()) => {
+            println!("  Applied {} to nftables", rule.id);
+            true
+        }
+        Err(e) => {
+            eprintln!("  Failed to apply {}: {}", rule.id, e);
+            false
         }
     }
 }
 
-/// Extract action from extended communities in path attributes
-fn extract_action(attrs: &[PathAttribute]) -> Action {
-    for attr in attrs {
-        if let PathAttribute::ExtendedCommunities(data) = attr {
-            // Parse extended communities (8 bytes each)
-            for chunk in data.chunks(8) {
-                if chunk.len() == 8 {
-                    if let Ok((_, action)) = TrafficAction::from_bytes((chunk, 0)) {
-                        match action {
-                            TrafficAction::RateBytes { rate, .. } => {
-                                if rate == 0.0 {
-                                    return Action::Drop;
-                                }
-                                return Action::RateLimit {
-                                    bytes_per_sec: rate,
-                                };
-                            }
-                            TrafficAction::RatePackets { rate, .. } => {
-                                if rate == 0.0 {
-                                    return Action::Drop;
-                                }
-                                // Convert packets/sec to approximate bytes/sec
-                                return Action::RateLimit {
-                                    bytes_per_sec: rate * 1500.0,
-                                };
-                            }
-                            TrafficAction::Action { terminal, .. } => {
-                                if terminal {
-                                    return Action::Accept;
-                                }
-                            }
-                            TrafficAction::TrafficMarking { dscp, .. } => {
-                                return Action::Mark { dscp };
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
+fn uninstall(rule: &Rule, nft: &mut Nftables, dry_run: bool) {
+    if dry_run {
+        println!("  [dry-run] nft {}", nft.command_for_remove(rule));
+        return;
     }
-
-    // Default action: drop (common for FlowSpec DDoS mitigation)
-    Action::Drop
+    match nft.remove(rule) {
+        Ok(()) => println!("  Removed {} from nftables", rule.id),
+        Err(e) => eprintln!("  Failed to remove {}: {}", rule.id, e),
+    }
 }
