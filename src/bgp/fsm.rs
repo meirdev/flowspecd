@@ -1,5 +1,6 @@
 //! BGP Finite State Machine implementation per RFC 4271 Section 8
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use thiserror::Error;
@@ -11,6 +12,12 @@ use super::flowspec::{FlowSpecNlri, TrafficAction};
 use super::session::{Message, Session, SessionError};
 use super::update_builder::UpdateBuilder;
 use super::{ErrorCode, Notification, Open, Update};
+
+/// Action for a locally announced route given without `then`: discard
+const DEFAULT_LOCAL_ACTION: TrafficAction = TrafficAction::RateBytes {
+    as_number: 0,
+    rate: 0.0,
+};
 
 /// BGP FSM states per RFC 4271 Section 8.2.2
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -274,6 +281,13 @@ pub struct Fsm {
 
     /// Command receiver for FlowSpec injection and control commands
     command_rx: Option<mpsc::Receiver<PipeCommand>>,
+
+    /// Routes injected through the command pipe. They outlive the session
+    /// and are announced again each time one is established.
+    local_routes: HashMap<FlowSpecNlri, TrafficAction>,
+
+    /// Set once a shutdown command has been received
+    shutdown_requested: bool,
 }
 
 impl Fsm {
@@ -291,12 +305,50 @@ impl Fsm {
             hold_timer: TimerState::new(),
             keepalive_timer: TimerState::new(),
             command_rx: None,
+            local_routes: HashMap::new(),
+            shutdown_requested: false,
         }
     }
 
     /// Set the command receiver for FlowSpec injection and control commands
     pub fn set_command_receiver(&mut self, rx: mpsc::Receiver<PipeCommand>) {
         self.command_rx = Some(rx);
+    }
+
+    /// True once the operator asked for shutdown through the command pipe
+    pub fn shutdown_requested(&self) -> bool {
+        self.shutdown_requested
+    }
+
+    /// Announce every locally injected route to the peer. Called when a
+    /// session is established, so routes injected earlier (or before a
+    /// reconnect) are not lost.
+    pub async fn advertise_local_routes(&mut self) -> Result<(), FsmError> {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(());
+        };
+        for (nlri, action) in &self.local_routes {
+            eprintln!("FSM: Announcing local route: {:?}", nlri.components);
+            let mut builder = UpdateBuilder::new();
+            builder.announce(nlri.clone(), action.clone());
+            session.send_update(builder.build()).await?;
+        }
+        Ok(())
+    }
+
+    /// Keep the set of locally injected routes in step with a pipe command
+    fn record_local_route(&mut self, cmd: &super::command::Command) {
+        use super::command::Operation;
+
+        match cmd.operation {
+            Operation::Announce => {
+                let action = cmd.action.clone().unwrap_or(DEFAULT_LOCAL_ACTION);
+                self.local_routes.insert(cmd.flowspec.clone(), action);
+            }
+            Operation::Withdraw => {
+                self.local_routes.remove(&cmd.flowspec);
+            }
+        }
     }
 
     /// Get current state
@@ -397,11 +449,18 @@ impl Fsm {
     }
 
     fn transition(&mut self, event: FsmEvent) -> (FsmState, FsmAction) {
+        // Local routes are recorded in every state; only sending them
+        // depends on the session
+        if let FsmEvent::CommandReceived(PipeCommand::FlowSpec(cmd)) = &event {
+            self.record_local_route(cmd);
+        }
+
         match (&self.state, event) {
             // === Command Events ===
             // Handle shutdown command in any state - triggers ManualStop
             (_, FsmEvent::CommandReceived(PipeCommand::Shutdown)) => {
                 eprintln!("FSM: Shutdown command received");
+                self.shutdown_requested = true;
                 // Delegate to ManualStop handling
                 return self.transition(FsmEvent::ManualStop);
             }
@@ -412,10 +471,7 @@ impl Fsm {
 
                 let (announce, withdraw) = match cmd.operation {
                     Operation::Announce => {
-                        let action = cmd.action.unwrap_or(TrafficAction::RateBytes {
-                            as_number: 0,
-                            rate: 0.0,
-                        });
+                        let action = cmd.action.unwrap_or(DEFAULT_LOCAL_ACTION);
                         (Some((cmd.flowspec, action)), None)
                     }
                     Operation::Withdraw => (None, Some(cmd.flowspec)),
@@ -424,9 +480,9 @@ impl Fsm {
                 (FsmState::Established, FsmAction::SendUpdate { announce, withdraw })
             }
 
-            // Ignore FlowSpec command in non-Established states
+            // Not established: the route is recorded and sent once it is
             (_, FsmEvent::CommandReceived(PipeCommand::FlowSpec(_))) => {
-                eprintln!("FSM: FlowSpec command ignored - session not established");
+                eprintln!("FSM: Session not established, command applies when it is");
                 (self.state, FsmAction::None)
             }
 
@@ -956,7 +1012,9 @@ impl Fsm {
                     if let Some(cmd) = result {
                         return Ok(FsmEvent::CommandReceived(cmd));
                     }
-                    // Channel closed, just continue
+                    // Channel closed: stop polling it, or this arm would
+                    // complete immediately forever
+                    self.command_rx = None;
                 }
 
                 // BGP message from session
@@ -1073,6 +1131,8 @@ impl Fsm {
             }
 
             FsmAction::ListenTcp => {
+                // Every path here follows a failed or absent connection
+                self.session = None;
                 if let Some(ref addr) = self.config.listen_addr {
                     eprintln!("FSM: Starting TCP listener on {}", addr);
                     match TcpListener::bind(addr).await {
@@ -1361,6 +1421,60 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn test_shutdown_command_sets_flag() {
+        let mut fsm = Fsm::new(test_config());
+        fsm.handle_event(FsmEvent::ManualStartWithPassiveTcp);
+        assert!(!fsm.shutdown_requested());
+        fsm.handle_event(FsmEvent::CommandReceived(PipeCommand::Shutdown));
+        assert!(fsm.shutdown_requested());
+        assert_eq!(fsm.state(), FsmState::Idle);
+    }
+
+    #[test]
+    fn test_local_routes_recorded_without_session() {
+        use crate::bgp::command::parse_pipe_command;
+        let cmd = |line: &str| FsmEvent::CommandReceived(parse_pipe_command(line).unwrap());
+
+        let mut fsm = Fsm::new(test_config());
+        fsm.handle_event(FsmEvent::ManualStartWithPassiveTcp);
+
+        // Not established: nothing is sent, but the routes are kept
+        let action = fsm.handle_event(cmd("announce flowspec destination-port =80 then discard"));
+        assert!(matches!(action, FsmAction::None));
+        fsm.handle_event(cmd("announce flowspec destination-port =443"));
+        assert_eq!(fsm.local_routes.len(), 2);
+
+        // Re-announcing replaces, withdrawing removes
+        fsm.handle_event(cmd("announce flowspec destination-port =80 then rate-limit 1000"));
+        assert_eq!(fsm.local_routes.len(), 2);
+        fsm.handle_event(cmd("withdraw flowspec destination-port =443"));
+        assert_eq!(fsm.local_routes.len(), 1);
+        assert!(matches!(
+            fsm.local_routes.values().next(),
+            Some(TrafficAction::RateBytes { rate, .. }) if *rate == 1000.0
+        ));
+    }
+
+    #[test]
+    fn test_local_routes_survive_session_loss() {
+        use crate::bgp::command::parse_pipe_command;
+
+        let mut fsm = Fsm::new(test_config());
+        fsm.handle_event(FsmEvent::ManualStart);
+        fsm.handle_event(FsmEvent::TcpConnectionConfirmed);
+        fsm.handle_event(FsmEvent::BgpOpen(Open::new(65002, 90, 0x0A000002)));
+        fsm.handle_event(FsmEvent::KeepAliveMsg);
+
+        let cmd = parse_pipe_command("announce flowspec destination-port =80 then discard").unwrap();
+        let action = fsm.handle_event(FsmEvent::CommandReceived(cmd));
+        assert!(matches!(action, FsmAction::SendUpdate { .. }));
+
+        fsm.handle_event(FsmEvent::TcpConnectionFails);
+        assert_eq!(fsm.state(), FsmState::Idle);
+        assert_eq!(fsm.local_routes.len(), 1);
     }
 
     #[test]

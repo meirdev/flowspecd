@@ -61,6 +61,15 @@ impl Rib {
         self.routes.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.routes.is_empty()
+    }
+
+    /// Forget every route, as when the session that announced them ends
+    pub fn clear(&mut self) {
+        self.routes.clear();
+    }
+
     /// All rules in evaluation order: the first one that matches a packet
     /// decides (RFC 8955 Section 5.1)
     pub fn ordered(&self) -> Vec<Rule> {
