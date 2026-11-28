@@ -1119,32 +1119,165 @@ fn full_ruleset() {
     assert_eq!(h.verdict(&tcp4()), XDP_DROP);
 }
 
-/// Not a pass/fail test: prints what one packet costs when it has to be
-/// compared against every rule, the worst case for the linear scan.
+/// The index must not change which rule wins: candidates found by prefix
+/// and rules that have to be tried for every packet are merged in
+/// evaluation order.
+#[test]
+#[ignore = "needs root: run with `make test-xdp`"]
+fn index_keeps_evaluation_order() {
+    let mut h = Harness::new();
+    let target = v4("10.1.0.2", "10.2.0.2");
+    let udp = target.clone().with(|k| k.proto = UDP);
+
+    // A rule with no prefix placed before a prefix rule still goes first
+    h.install_text(&["protocol =udp then discard", "destination 10.2.0.2/32"]);
+    assert_eq!(h.verdict(&udp), XDP_DROP);
+    assert_eq!(h.verdict(&target), XDP_PASS);
+    // ...and after it when the order is reversed
+    h.install_text(&["destination 10.2.0.2/32", "protocol =udp then discard"]);
+    assert_eq!(h.verdict(&udp), XDP_PASS);
+    // A packet outside the prefix only sees the rule without one
+    assert_eq!(h.verdict(&v4("10.1.0.2", "10.9.9.9").with(|k| k.proto = UDP)), XDP_DROP);
+
+    // Interleaved: prefix, no prefix, prefix, no prefix
+    h.install_text(&[
+        "destination 10.2.0.2/32 destination-port =1",
+        "destination-port =2 then discard",
+        "destination 10.2.0.0/16 destination-port [ =2 =3 ]",
+        "destination-port =3 then discard",
+        "destination 10.0.0.0/8 then discard",
+    ]);
+    let port = |d: u16| target.clone().with(|k| k.dport = d);
+    assert_eq!(h.verdict(&port(1)), XDP_PASS); // rule 1
+    assert_eq!(h.verdict(&port(2)), XDP_DROP); // rule 2 before rule 3
+    assert_eq!(h.verdict(&port(3)), XDP_PASS); // rule 3 before rule 4
+    assert_eq!(h.verdict(&port(4)), XDP_DROP); // rule 5
+    // Outside 10.0.0.0/8 only the two rules without a prefix apply
+    let elsewhere = |d: u16| v4("10.1.0.2", "192.168.5.9").with(|k| k.dport = d);
+    assert_eq!(h.verdict(&elsewhere(2)), XDP_DROP);
+    assert_eq!(h.verdict(&elsewhere(3)), XDP_DROP);
+    assert_eq!(h.verdict(&elsewhere(4)), XDP_PASS);
+}
+
+#[test]
+#[ignore = "needs root: run with `make test-xdp`"]
+fn index_handles_nested_prefixes() {
+    let mut h = Harness::new();
+    // Listed broadest first, the reverse of FlowSpec precedence, so each
+    // packet is decided by the broadest rule that covers it
+    h.install_text(&[
+        "destination 10.0.0.0/8 destination-port =8 then discard",
+        "destination 10.2.0.0/16 destination-port [ =8 =16 ]",
+        "destination 10.2.0.0/24 destination-port =24 then discard",
+        "destination 10.2.0.2/32 destination-port [ =24 =32 ]",
+        "destination 10.2.0.2/32 then discard",
+    ]);
+    let to = |dst: &str, port: u16| v4("10.1.0.2", dst).with(|k| k.dport = port);
+
+    // The /32 sees all five rules
+    assert_eq!(h.verdict(&to("10.2.0.2", 8)), XDP_DROP);
+    assert_eq!(h.verdict(&to("10.2.0.2", 16)), XDP_PASS);
+    assert_eq!(h.verdict(&to("10.2.0.2", 24)), XDP_DROP);
+    assert_eq!(h.verdict(&to("10.2.0.2", 32)), XDP_PASS);
+    assert_eq!(h.verdict(&to("10.2.0.2", 99)), XDP_DROP);
+    // A neighbour in the /24 sees the first three
+    assert_eq!(h.verdict(&to("10.2.0.3", 8)), XDP_DROP);
+    assert_eq!(h.verdict(&to("10.2.0.3", 24)), XDP_DROP);
+    assert_eq!(h.verdict(&to("10.2.0.3", 32)), XDP_PASS);
+    assert_eq!(h.verdict(&to("10.2.0.3", 99)), XDP_PASS);
+    // In the /16 but not the /24: the first two
+    assert_eq!(h.verdict(&to("10.2.9.9", 16)), XDP_PASS);
+    assert_eq!(h.verdict(&to("10.2.9.9", 24)), XDP_PASS);
+    // In the /8 only
+    assert_eq!(h.verdict(&to("10.200.0.1", 8)), XDP_DROP);
+    assert_eq!(h.verdict(&to("10.200.0.1", 16)), XDP_PASS);
+    // Outside everything
+    assert_eq!(h.verdict(&to("192.168.5.9", 8)), XDP_PASS);
+}
+
+#[test]
+#[ignore = "needs root: run with `make test-xdp`"]
+fn index_by_source_and_both_families() {
+    let mut h = Harness::new();
+    // Only source prefixes: the index is keyed by source address
+    h.install_text(&[
+        "source 10.1.0.2/32 then discard",
+        "source 10.1.0.0/24 destination-port =443",
+        "source 10.1.0.0/16 then discard",
+        "source 2001:db8:1::/48 then discard",
+        "source 2001:db8:1::2/128 destination-port =80",
+    ]);
+    assert_eq!(h.verdict(&v4("10.1.0.2", "10.2.0.2")), XDP_DROP);
+    assert_eq!(h.verdict(&v4("10.1.0.3", "10.2.0.2").with(|k| k.dport = 443)), XDP_PASS);
+    assert_eq!(h.verdict(&v4("10.1.0.3", "10.2.0.2")), XDP_DROP);
+    assert_eq!(h.verdict(&v4("10.1.9.9", "10.2.0.2").with(|k| k.dport = 443)), XDP_DROP);
+    assert_eq!(h.verdict(&v4("10.3.0.1", "10.2.0.2")), XDP_PASS);
+    // The same address bytes in the other family are a different key:
+    // 2001:db8:1::/48 starts 0x20 0x01, and so does 32.1.13.184
+    assert_eq!(h.verdict(&v4("32.1.13.184", "10.2.0.2")), XDP_PASS);
+    assert_eq!(h.verdict(&v6("2001:db8:1::2", "2001:db8:2::2")), XDP_DROP);
+    assert_eq!(h.verdict(&v6("2001:db8:1::3", "2001:db8:2::2")), XDP_DROP);
+    assert_eq!(h.verdict(&v6("2001:db8:2::3", "2001:db8:2::2")), XDP_PASS);
+
+    // An IPv6 prefix with an offset cannot be indexed and is tried for
+    // every IPv6 packet, in order with the indexed ones
+    h.install_text(&[
+        "destination ::1234:5678:0:0/96/64 then discard",
+        "destination 2001:db8:2::/48",
+        "destination 2001:db8::/32 then discard",
+    ]);
+    assert_eq!(h.verdict(&v6("fd00::1", "2001:db8:2:0:1234:5678::1")), XDP_DROP);
+    assert_eq!(h.verdict(&v6("fd00::1", "2001:db8:2::1")), XDP_PASS);
+    assert_eq!(h.verdict(&v6("fd00::1", "2001:db8:3::1")), XDP_DROP);
+    assert_eq!(h.verdict(&v6("fd00::1", "fd00::1234:5678:0:1")), XDP_DROP);
+    assert_eq!(h.verdict(&v6("fd00::1", "fd00::2")), XDP_PASS);
+}
+
+/// Not a pass/fail test: prints what one packet costs against rulesets of
+/// different shapes. With the prefix index the cost follows the number of
+/// rules that could match the packet's address, not the size of the ruleset.
 #[test]
 #[ignore = "needs root: run with `make test-xdp`"]
 fn scan_cost() {
     let mut h = Harness::new();
+    // TCP 10.1.0.2:40000 -> 10.2.0.2:80
     let probe = tcp4().build();
 
-    for count in [0usize, 1, 16, 64, 256, MAX_RULES] {
-        let rules: Vec<Rule> = (0..count)
-            .map(|i| {
-                rule(&format!(
-                    "destination 172.16.{}.{}/32 protocol =tcp destination-port [ =80 >=8000&<=8080 ] then discard",
-                    i / 256,
-                    i % 256
-                ))
-            })
-            .collect();
-        h.install(&rules);
-        let outcome = h.backend.test_run(&probe, 200_000).unwrap();
-        assert_eq!(outcome.verdict, XDP_PASS);
-        println!(
-            "scan_cost: {:>3} rules, none matching: {:>5} ns per packet",
-            count,
-            outcome.duration.as_nanos()
-        );
+    let shapes: [(&str, fn(usize) -> String); 5] = [
+        ("each rule a different destination /32", |i| {
+            format!("destination 172.16.{}.{}/32 destination-port =80 then discard", i / 256, i % 256)
+        }),
+        ("each rule a different source /32", |i| {
+            format!("source 172.16.{}.{}/32 destination-port =80 then discard", i / 256, i % 256)
+        }),
+        ("all rules on the packet's destination /32", |i| {
+            format!("destination 10.2.0.2/32 destination-port ={} then discard", 1000 + i)
+        }),
+        ("all rules on the packet's /24, nested /32 last", |i| {
+            if i == 0 {
+                "destination 10.2.0.2/32 destination-port =1 then discard".to_string()
+            } else {
+                format!("destination 10.2.0.0/24 destination-port ={} then discard", 1000 + i)
+            }
+        }),
+        ("no prefix at all (port rules)", |i| {
+            format!("destination-port ={} then discard", 1000 + i)
+        }),
+    ];
+
+    for (name, make) in shapes {
+        println!("scan_cost: {}", name);
+        for count in [1usize, 16, 64, 256, MAX_RULES] {
+            let rules: Vec<Rule> = (0..count).map(|i| rule(&make(i))).collect();
+            h.install(&rules);
+            let outcome = h.backend.test_run(&probe, 100_000).unwrap();
+            assert_eq!(outcome.verdict, XDP_PASS);
+            println!(
+                "scan_cost:   {:>3} rules: {:>5} ns per packet",
+                count,
+                outcome.duration.as_nanos()
+            );
+        }
     }
 }
 
@@ -1338,7 +1471,9 @@ fn random_rulesets_agree_with_the_reference() {
         // Rules of both families in one ruleset, as in real use
         let mut texts: Vec<String> = Vec::new();
         let mut rules: Vec<Rule> = Vec::new();
-        for _ in 0..1 + rng.below(8) {
+        // Mostly small rulesets, some large enough for long nested lists
+        let size = if rng.chance(15) { 10 + rng.below(40) } else { 1 + rng.below(8) };
+        for _ in 0..size {
             let family = rng_family(&mut rng);
             let text = random_rule_text(&mut rng, family);
             // A generated rule may be one that can never match, or one this

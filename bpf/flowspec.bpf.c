@@ -216,13 +216,60 @@ struct fs_bucket {
 	__u64 tokens;
 };
 
-// The rules array holds two banks of FS_MAX_RULES. User space fills the
-// inactive bank and then switches `active` in one write, so a packet is
-// always judged by one complete ruleset.
-struct fs_active {
-	__u32 base;  // first index of the active bank
-	__u32 count; // rules in it
+// Everything that describes a ruleset exists twice, in two "banks". User
+// space fills the bank the program is not reading and then switches
+// `active` (a single 32-bit write), so a packet is always judged by one
+// complete ruleset.
+//
+// A bank holds:
+//   rules       the rules in evaluation order; a rule's position is its slot
+//   candidates  lists of slots, each in ascending (evaluation) order
+//   prefixes    longest-prefix-match index from an address to one such list
+//   layout      where the lists are and which address the index is keyed by
+//
+// Scanning every rule for every packet is linear in the ruleset. Instead the
+// packet's address is looked up in `prefixes`, which yields the slots of
+// exactly those rules whose prefix covers it. Rules that cannot be indexed
+// (no prefix on the indexed address, or an IPv6 prefix with an offset) are in
+// the bank's "wild" list. The two lists are merged by slot, so rules are
+// still tried in evaluation order and the first match decides.
+
+// Slots in one bank's candidate lists (FS_MAX_CANDIDATES in user space)
+#define FS_MAX_CANDIDATES (8 * FS_MAX_RULES)
+#define FS_NO_SLOT 0xffffffffu
+
+enum {
+	FS_INDEX_NONE = 0, // every rule is in the wild list
+	FS_INDEX_DST = 1,
+	FS_INDEX_SRC = 2,
 };
+
+struct fs_layout {
+	__u32 wild_start; // within the bank's candidates
+	__u32 wild_count;
+	__u32 index_kind;
+	__u32 pad;
+};
+
+// A candidate list, as a span of the bank's candidates
+struct fs_span {
+	__u32 start;
+	__u32 count;
+};
+
+// LPM key: the bank and family are matched exactly, being covered by every
+// entry's prefix length, then the address by its own prefix length
+struct fs_lpm_key {
+	__u32 prefixlen; // 16 + address prefix length
+	__u8 bank;
+	__u8 family;
+	__u8 addr[16]; // IPv4 in the first four bytes
+	__u8 pad[2];
+};
+_Static_assert(sizeof(struct fs_lpm_key) == 24, "fs_lpm_key layout");
+
+#define BPF_MAP_TYPE_LPM_TRIE 11
+#define BPF_F_NO_PREALLOC 1
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -233,9 +280,32 @@ struct {
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 2 * FS_MAX_CANDIDATES);
+	__type(key, __u32);
+	__type(value, __u32);
+} candidates SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(max_entries, 2 * FS_MAX_RULES);
+	__type(key, struct fs_lpm_key);
+	__type(value, struct fs_span);
+} prefixes SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 2);
+	__type(key, __u32);
+	__type(value, struct fs_layout);
+} layout SEC(".maps");
+
+// The bank in use: 0 or 1
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, 1);
 	__type(key, __u32);
-	__type(value, struct fs_active);
+	__type(value, __u32);
 } active SEC(".maps");
 
 // Keyed by rule id so counters survive a rule moving to another slot
@@ -274,9 +344,19 @@ struct pkt {
 	__u8 icmp_code;
 };
 
+// One candidate list being read: the next slot it offers, and where the
+// following ones are
+struct cursor {
+	__u32 head; // FS_NO_SLOT when the list is exhausted
+	__u32 next; // index into candidates of the slot after head
+	__u32 end;
+};
+
 struct scan {
 	struct pkt p;
-	__u32 base;
+	__u32 rule_base; // first index of the bank in rules
+	struct cursor indexed;
+	struct cursor wild;
 	// Result: copied out of the matching rule
 	__u8 hit;
 	__u8 verdict;
@@ -370,12 +450,47 @@ static __always_inline int rule_matches(const struct fs_rule *r,
 	return 1;
 }
 
-// bpf_loop callback: test rule `index` of the active bank. Returning 1
-// stops the loop.
+// Move a cursor to its next slot
+static __always_inline void cursor_advance(struct cursor *c)
+{
+	c->head = FS_NO_SLOT;
+	if (c->next < c->end) {
+		__u32 key = c->next;
+		__u32 *slot = bpf_map_lookup_elem(&candidates, &key);
+		if (slot)
+			c->head = *slot;
+		c->next++;
+	}
+}
+
+// Point a cursor at candidates[start .. start + count)
+static __always_inline void cursor_open(struct cursor *c, __u32 start,
+					__u32 count)
+{
+	c->next = start;
+	c->end = start + count;
+	cursor_advance(c);
+}
+
+// bpf_loop callback: test the next candidate rule. Both lists are in
+// ascending slot order, so taking the lower head each time visits the
+// candidates in evaluation order. Returning 1 stops the loop.
 static long scan_rule(__u32 index, void *data)
 {
 	struct scan *s = data;
-	__u32 key = s->base + index;
+	__u32 slot;
+
+	if (s->indexed.head <= s->wild.head) {
+		slot = s->indexed.head;
+		cursor_advance(&s->indexed);
+	} else {
+		slot = s->wild.head;
+		cursor_advance(&s->wild);
+	}
+	if (slot == FS_NO_SLOT)
+		return 1;
+
+	__u32 key = s->rule_base + slot;
 	struct fs_rule *r = bpf_map_lookup_elem(&rules, &key);
 
 	if (!r)
@@ -583,19 +698,49 @@ int flowspec(struct xdp_md *ctx)
 		}
 	}
 
-	// Scan the active ruleset
+	// Find the candidate rules in the active bank
 	__u32 zero = 0;
-	struct fs_active *act = bpf_map_lookup_elem(&active, &zero);
-	if (!act)
+	__u32 *active_bank = bpf_map_lookup_elem(&active, &zero);
+	if (!active_bank)
 		return XDP_PASS;
-	__u32 count = act->count;
-	s.base = act->base;
-	if (!count)
+	__u32 bank = *active_bank & 1;
+	struct fs_layout *lay = bpf_map_lookup_elem(&layout, &bank);
+	if (!lay)
 		return XDP_PASS;
-	if (count > FS_MAX_RULES)
-		count = FS_MAX_RULES;
 
-	bpf_loop(count, scan_rule, &s, 0);
+	__u32 cand_base = bank * FS_MAX_CANDIDATES;
+	__u32 wild_count = lay->wild_count;
+	__u32 indexed_count = 0;
+	s.rule_base = bank * FS_MAX_RULES;
+	s.indexed.head = FS_NO_SLOT;
+
+	if (lay->index_kind != FS_INDEX_NONE) {
+		struct fs_lpm_key key = {};
+		key.prefixlen = 16 + (p->family == 4 ? 32 : 128);
+		key.bank = bank;
+		key.family = p->family;
+		if (lay->index_kind == FS_INDEX_DST)
+			__builtin_memcpy(key.addr, p->dst, sizeof(key.addr));
+		else
+			__builtin_memcpy(key.addr, p->src, sizeof(key.addr));
+
+		struct fs_span *span = bpf_map_lookup_elem(&prefixes, &key);
+		if (span) {
+			indexed_count = span->count;
+			cursor_open(&s.indexed, cand_base + span->start,
+				    indexed_count);
+		}
+	}
+	if (!indexed_count && !wild_count)
+		return XDP_PASS;
+	cursor_open(&s.wild, cand_base + lay->wild_start, wild_count);
+
+	// Each iteration consumes one candidate; a rule is in one list only
+	if (indexed_count > FS_MAX_RULES)
+		indexed_count = FS_MAX_RULES;
+	if (wild_count > FS_MAX_RULES)
+		wild_count = FS_MAX_RULES;
+	bpf_loop(indexed_count + wild_count, scan_rule, &s, 0);
 	if (!s.hit)
 		return XDP_PASS;
 

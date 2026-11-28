@@ -125,6 +125,8 @@ flowspecd --backend xdp --xdp-interface eth0 --listen 0.0.0.0:179
 
 The XDP program is `bpf/flowspec.bpf.c`. It is compiled with clang when the daemon is built and embedded in the binary, so clang is a build requirement but nothing extra is needed at run time. Rate limits use a token bucket holding one second of traffic; under multi-CPU contention the enforced rate is approximate.
 
+A packet is not compared with every rule. On each ruleset change the daemon builds a longest-prefix-match index on the destination or the source address, whichever narrows the search more, and a packet is only compared with the rules whose prefix contains its address, plus the rules that have no prefix on that address. The cost per packet therefore follows the number of rules that could apply to its address: 512 rules for 512 different hosts cost the same as one rule, while 512 rules on the same host are still tried one by one.
+
 ## nftables layout
 
 The daemon owns the table `inet flowspec` and recreates it on startup. Do not put your own rules in it.
