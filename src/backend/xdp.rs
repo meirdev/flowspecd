@@ -224,6 +224,15 @@ impl IndexPrefix {
     }
 }
 
+/// In a list's `start`: the list is a consecutive run of slots beginning at
+/// the slot in the remaining bits, and is not stored (FS_RUN)
+const RUN_FLAG: u32 = 0x8000_0000;
+
+/// True for a non-empty list of consecutive slots
+fn is_run(list: &[u32]) -> bool {
+    !list.is_empty() && list.windows(2).all(|pair| pair[1] == pair[0] + 1)
+}
+
 /// How a ruleset is laid out for lookup: which rules the index finds by
 /// prefix, and which have to be tried for every packet.
 ///
@@ -270,9 +279,14 @@ impl Plan {
         Self { kind, wild, lists }
     }
 
-    /// Slots the candidate lists take in the map
+    /// Slots the candidate lists take in the map. A list that is a
+    /// consecutive run of slots is not stored.
     fn candidates(&self) -> usize {
-        self.wild.len() + self.lists.iter().map(|(_, l)| l.len()).sum::<usize>()
+        std::iter::once(&self.wild)
+            .chain(self.lists.iter().map(|(_, list)| list))
+            .filter(|list| !is_run(list))
+            .map(Vec::len)
+            .sum()
     }
 
     /// Most rules any one packet has to be compared with
@@ -610,9 +624,18 @@ impl Kernel {
         let candidate_base = bank * MAX_CANDIDATES as u32;
         let mut next_candidate = 0u32;
         let mut write_list = |candidates: &mut Array<MapData, u32>, list: &[u32]| {
+            let count = list.len() as u32;
+            // Consecutive slots need no storage: the program counts
+            // through them from the first
+            if is_run(list) {
+                return Ok(FsSpan {
+                    start: list[0] | RUN_FLAG,
+                    count,
+                });
+            }
             let span = FsSpan {
                 start: next_candidate,
-                count: list.len() as u32,
+                count,
             };
             for slot in list {
                 candidates
@@ -936,7 +959,9 @@ mod tests {
         assert_eq!(list_for(&plan, "10.0.0.0/8"), [4]);
         assert_eq!(list_for(&plan, "192.168.0.0/16"), [5]);
         assert_eq!(plan.lists.len(), 4);
-        assert_eq!(plan.candidates(), 1 + 4 + 2 + 1 + 1);
+        // Stored: the two lists with gaps. The single-rule lists and the
+        // wild list are runs.
+        assert_eq!(plan.candidates(), 4 + 2);
         // Worst case: the wild rule plus the longest list
         assert_eq!(plan.worst_scan(), 5);
     }
@@ -988,19 +1013,47 @@ mod tests {
     }
 
     #[test]
+    fn test_runs_are_not_stored() {
+        assert!(is_run(&[7]));
+        assert!(is_run(&[3, 4, 5]));
+        assert!(!is_run(&[3, 5]));
+        assert!(!is_run(&[]));
+
+        // An unindexed ruleset is one run: slots 0, 1, 2, ...
+        let plan = Plan::best(&compiled(&["destination-port =80", "protocol =udp", "dscp =46"]));
+        assert_eq!(plan.kind, IndexKind::None);
+        assert_eq!(plan.candidates(), 0);
+
+        // Rules announced together for one prefix are a run too, and so is
+        // the list of a prefix nested in it when the rules are in order
+        let plan = Plan::best(&compiled(&[
+            "destination 10.2.0.2/32 destination-port =1",
+            "destination 10.2.0.2/32 destination-port =2",
+            "destination 10.2.0.0/24 destination-port =3",
+            "destination 10.2.0.0/24 destination-port =4",
+        ]));
+        assert_eq!(list_for(&plan, "10.2.0.2/32"), [0, 1, 2, 3]);
+        assert_eq!(list_for(&plan, "10.2.0.0/24"), [2, 3]);
+        assert_eq!(plan.candidates(), 0);
+    }
+
+    #[test]
     fn test_plan_falls_back_when_lists_do_not_fit() {
-        // 16 nested prefixes with 32 rules each: the list of the k-th
-        // holds 32*k rules, 4352 slots in total, more than the map has
-        let mut texts = Vec::new();
-        for level in 0..16 {
-            for port in 0..32 {
-                texts.push(format!(
+        // 18 nested prefixes with 28 rules each, interleaved so that the
+        // list of each prefix has gaps and must be stored. The list of the
+        // k-th prefix holds 28*k rules: 4284 slots for the first 17, more
+        // than the map has. (The last one holds every rule and is a run.)
+        const LEVELS: usize = 18;
+        const PER_LEVEL: usize = 28;
+        let texts: Vec<String> = (0..LEVELS * PER_LEVEL)
+            .map(|i| {
+                format!(
                     "destination 10.0.0.0/{} destination-port ={}",
-                    8 + level,
-                    1000 + level * 32 + port
-                ));
-            }
-        }
+                    8 + i % LEVELS,
+                    1000 + i
+                )
+            })
+            .collect();
         let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
         let rules = compiled(&refs);
 
@@ -1008,8 +1061,8 @@ mod tests {
         let plan = Plan::best(&rules);
         // Still correct, just unindexed: every rule in the wild list
         assert_eq!(plan.kind, IndexKind::None);
-        assert_eq!(plan.wild.len(), 512);
-        assert_eq!(plan.candidates(), 512);
+        assert_eq!(plan.wild.len(), LEVELS * PER_LEVEL);
+        assert_eq!(plan.candidates(), 0);
     }
 
     #[test]

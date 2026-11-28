@@ -1270,7 +1270,15 @@ fn scan_cost() {
         for count in [1usize, 16, 64, 256, MAX_RULES] {
             let rules: Vec<Rule> = (0..count).map(|i| rule(&make(i))).collect();
             h.install(&rules);
-            let outcome = h.backend.test_run(&probe, 100_000).unwrap();
+            // A single short run right after a commit is dominated by
+            // whatever the kernel is still doing with the old ruleset's
+            // map entries, so warm up first and time a longer run
+            let warm_up = std::time::Instant::now();
+            while warm_up.elapsed() < std::time::Duration::from_millis(300) {
+                h.backend.test_run(&probe, 50_000).unwrap();
+            }
+            let repeat = if count <= 16 { 2_000_000 } else { 200_000 };
+            let outcome = h.backend.test_run(&probe, repeat).unwrap();
             assert_eq!(outcome.verdict, XDP_PASS);
             println!(
                 "scan_cost:   {:>3} rules: {:>5} ns per packet",
