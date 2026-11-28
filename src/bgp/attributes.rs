@@ -112,17 +112,17 @@ impl MpReachNlri {
         })
     }
 
-    /// True for the only family whose NLRI we can interpret
-    pub fn is_ipv4_flowspec(&self) -> bool {
-        self.afi == Afi::Ipv4 && self.safi == Safi::FlowSpec
+    /// True for IPv4/IPv6 FlowSpec, the families whose NLRI we interpret
+    pub fn is_flowspec(&self) -> bool {
+        self.safi == Safi::FlowSpec
     }
 
-    /// Parse FlowSpec NLRI if this is an IPv4 FlowSpec attribute
+    /// Parse FlowSpec NLRI if this is a FlowSpec attribute
     pub fn parse_flowspec(&self) -> Result<Vec<FlowSpecNlri>, DekuError> {
-        if !self.is_ipv4_flowspec() {
-            return Err(malformed("not an IPv4 FlowSpec NLRI"));
+        if !self.is_flowspec() {
+            return Err(malformed("not a FlowSpec NLRI"));
         }
-        FlowSpecNlri::parse_list(&self.nlri)
+        FlowSpecNlri::parse_list(&self.nlri, self.afi)
     }
 }
 
@@ -138,17 +138,17 @@ impl MpUnreachNlri {
         })
     }
 
-    /// True for the only family whose NLRI we can interpret
-    pub fn is_ipv4_flowspec(&self) -> bool {
-        self.afi == Afi::Ipv4 && self.safi == Safi::FlowSpec
+    /// True for IPv4/IPv6 FlowSpec, the families whose NLRI we interpret
+    pub fn is_flowspec(&self) -> bool {
+        self.safi == Safi::FlowSpec
     }
 
     /// Parse FlowSpec withdrawn NLRI
     pub fn parse_flowspec(&self) -> Result<Vec<FlowSpecNlri>, DekuError> {
-        if !self.is_ipv4_flowspec() {
-            return Err(malformed("not an IPv4 FlowSpec NLRI"));
+        if !self.is_flowspec() {
+            return Err(malformed("not a FlowSpec NLRI"));
         }
-        FlowSpecNlri::parse_list(&self.withdrawn)
+        FlowSpecNlri::parse_list(&self.withdrawn, self.afi)
     }
 }
 
@@ -335,15 +335,24 @@ mod tests {
     }
 
     #[test]
-    fn test_flowspec_vpn_and_ipv6_not_parsed_as_ipv4() {
+    fn test_flowspec_vpn_not_parsed() {
+        // SAFI 134 carries a route distinguisher we do not model
         let vpn = MpReachNlri::from_bytes(&[0x00, 0x01, 0x86, 0x00, 0x00, 0x03, 0x05, 0x81, 0x50])
             .unwrap();
-        assert!(!vpn.is_ipv4_flowspec());
+        assert!(!vpn.is_flowspec());
         assert!(vpn.parse_flowspec().is_err());
+    }
 
-        let v6 = MpUnreachNlri::from_bytes(&[0x00, 0x02, 0x85, 0x03, 0x05, 0x81, 0x50]).unwrap();
-        assert!(!v6.is_ipv4_flowspec());
-        assert!(v6.parse_flowspec().is_err());
+    #[test]
+    fn test_ipv6_flowspec_uses_ipv6_encoding() {
+        // AFI 2: withdraw dest 2001:db8::/32
+        let v6 = MpUnreachNlri::from_bytes(&[
+            0x00, 0x02, 0x85, 0x07, 0x01, 0x20, 0x00, 0x20, 0x01, 0x0d, 0xb8,
+        ])
+        .unwrap();
+        assert!(v6.is_flowspec());
+        let nlris = v6.parse_flowspec().unwrap();
+        assert_eq!(nlris[0].afi, Afi::Ipv6);
     }
 
     #[test]

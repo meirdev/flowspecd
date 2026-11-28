@@ -16,9 +16,13 @@ pub const BGP_HEADER_LEN: usize = 19;
 pub const BGP_MAX_MESSAGE_LEN: usize = 4096;
 /// Maximum IPv4 prefix length in bits
 pub const IPV4_MAX_PREFIX_LEN: u8 = 32;
+/// Maximum IPv6 prefix length in bits
+pub const IPV6_MAX_PREFIX_LEN: u8 = 128;
 
 /// Address Family Identifier (RFC 4760)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, FromPrimitive, ToPrimitive, DekuRead, DekuWrite)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, FromPrimitive, ToPrimitive, DekuRead, DekuWrite,
+)]
 #[deku(id_type = "u16", endian = "big")]
 #[repr(u16)]
 pub enum Afi {
@@ -173,7 +177,7 @@ impl std::fmt::Display for Notification {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, DekuRead, DekuWrite)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, DekuRead, DekuWrite)]
 pub struct Prefix {
     #[deku(assert = "*length <= IPV4_MAX_PREFIX_LEN")]
     pub length: u8,
@@ -219,6 +223,10 @@ impl Capability {
 
     pub fn ipv4_flowspec() -> Self {
         Self::multi_protocol(Afi::Ipv4, Safi::FlowSpec)
+    }
+
+    pub fn ipv6_flowspec() -> Self {
+        Self::multi_protocol(Afi::Ipv6, Safi::FlowSpec)
     }
 
     /// Encode capability as bytes (code + length + value)
@@ -310,6 +318,7 @@ impl Open {
         let mut opt_params = vec![];
         opt_params.extend(Capability::ipv4_unicast().to_opt_param());
         opt_params.extend(Capability::ipv4_flowspec().to_opt_param());
+        opt_params.extend(Capability::ipv6_flowspec().to_opt_param());
 
         Self {
             version: BGP_VERSION,
@@ -405,13 +414,13 @@ impl Update {
             }
         }
 
-        // FlowSpec NLRI must be well-formed (RFC 8955 Section 4.2)
+        // FlowSpec NLRI must be well-formed (RFC 8955 Section 4.2, RFC 8956 Section 3)
         for attr in &attrs {
             let parsed = match attr {
-                attributes::PathAttribute::MpReachNlri(mp) if mp.is_ipv4_flowspec() => {
+                attributes::PathAttribute::MpReachNlri(mp) if mp.is_flowspec() => {
                     mp.parse_flowspec()
                 }
-                attributes::PathAttribute::MpUnreachNlri(mp) if mp.is_ipv4_flowspec() => {
+                attributes::PathAttribute::MpUnreachNlri(mp) if mp.is_flowspec() => {
                     mp.parse_flowspec()
                 }
                 _ => continue,

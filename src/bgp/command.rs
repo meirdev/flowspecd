@@ -9,10 +9,13 @@
 
 use std::fmt;
 
+use std::net::Ipv6Addr;
+
 use super::flowspec::{
-    BitmaskMatch, BitmaskOp, Component, FlowSpecNlri, NumericMatch, NumericOp, TrafficAction,
+    BitmaskMatch, BitmaskOp, Component, FlowSpecNlri, NumericMatch, NumericOp, PrefixV6,
+    TrafficAction,
 };
-use super::Prefix;
+use super::{Afi, Prefix, IPV6_MAX_PREFIX_LEN};
 
 /// Command received from the pipe - can be FlowSpec or control command
 #[derive(Debug, Clone)]
@@ -144,18 +147,32 @@ pub fn parse_command(line: &str) -> Result<Command, ParseError> {
                 if i >= tokens.len() {
                     return Err(ParseError::MissingValue("source".to_string()));
                 }
-                let prefix = parse_prefix(tokens[i])?;
-                components.push(Component::SourcePrefix(prefix));
+                components.push(if tokens[i].contains(':') {
+                    Component::SourcePrefixV6(parse_prefix_v6(tokens[i])?)
+                } else {
+                    Component::SourcePrefix(parse_prefix(tokens[i])?)
+                });
             }
             "destination" => {
                 i += 1;
                 if i >= tokens.len() {
                     return Err(ParseError::MissingValue("destination".to_string()));
                 }
-                let prefix = parse_prefix(tokens[i])?;
-                components.push(Component::DestinationPrefix(prefix));
+                components.push(if tokens[i].contains(':') {
+                    Component::DestinationPrefixV6(parse_prefix_v6(tokens[i])?)
+                } else {
+                    Component::DestinationPrefix(parse_prefix(tokens[i])?)
+                });
             }
-            "protocol" => {
+            "flow-label" => {
+                i += 1;
+                if i >= tokens.len() {
+                    return Err(ParseError::MissingValue("flow-label".to_string()));
+                }
+                let m = parse_numeric_value(tokens[i])?;
+                components.push(Component::FlowLabel(vec![m]));
+            }
+            "protocol" | "next-header" => {
                 i += 1;
                 if i >= tokens.len() {
                     return Err(ParseError::MissingValue("protocol".to_string()));
@@ -268,10 +285,66 @@ pub fn parse_command(line: &str) -> Result<Command, ParseError> {
         i += 1;
     }
 
+    // The address family follows the prefixes; a rule without any is IPv4
+    let is_v6 = |c: &Component| {
+        matches!(
+            c,
+            Component::DestinationPrefixV6(_) | Component::SourcePrefixV6(_) | Component::FlowLabel(_)
+        )
+    };
+    let is_v4 = |c: &Component| {
+        matches!(
+            c,
+            Component::DestinationPrefix(_) | Component::SourcePrefix(_)
+        )
+    };
+    let afi = if components.iter().any(is_v6) {
+        if components.iter().any(is_v4) {
+            return Err(ParseError::InvalidPrefix(
+                "IPv4 and IPv6 components in one rule".to_string(),
+            ));
+        }
+        Afi::Ipv6
+    } else {
+        Afi::Ipv4
+    };
+
     Ok(Command {
         operation,
-        flowspec: FlowSpecNlri { components },
+        flowspec: FlowSpecNlri { afi, components },
         action,
+    })
+}
+
+/// Parse an IPv6 prefix: "2001:db8::/32", or "addr/length/offset" to match
+/// only address bits `offset..length` (RFC 8956 Section 3.1)
+fn parse_prefix_v6(s: &str) -> Result<PrefixV6, ParseError> {
+    let invalid = || ParseError::InvalidPrefix(s.to_string());
+
+    let mut parts = s.split('/');
+    let addr: Ipv6Addr = parts.next().ok_or_else(invalid)?.parse().map_err(|_| invalid())?;
+    let length: u8 = parts.next().ok_or_else(invalid)?.parse().map_err(|_| invalid())?;
+    let offset: u8 = match parts.next() {
+        Some(o) => o.parse().map_err(|_| invalid())?,
+        None => 0,
+    };
+    if parts.next().is_some() || length > IPV6_MAX_PREFIX_LEN || offset > length {
+        return Err(invalid());
+    }
+
+    // Left-align bits offset..length and clear everything after them
+    let bits = (length - offset) as u32;
+    let aligned = u128::from(addr).checked_shl(offset as u32).unwrap_or(0);
+    let masked = match bits {
+        0 => 0,
+        bits => aligned & (u128::MAX << (128 - bits)),
+    };
+    let pattern = masked.to_be_bytes()[..PrefixV6::pattern_len(length, offset)].to_vec();
+
+    Ok(PrefixV6 {
+        length,
+        offset,
+        pattern,
     })
 }
 
@@ -321,6 +394,7 @@ fn parse_protocol(s: &str) -> Result<NumericMatch, ParseError> {
         "tcp" => 6,
         "udp" => 17,
         "icmp" => 1,
+        "icmpv6" | "ipv6-icmp" => 58,
         "gre" => 47,
         "esp" => 50,
         "ah" => 51,
@@ -795,6 +869,47 @@ mod tests {
     fn test_invalid_prefix_length() {
         assert!(parse_command("announce flowspec destination 10.0.0.0/33 then discard").is_err());
         assert!(parse_command("announce flowspec destination 10.0.0.0/32 then discard").is_ok());
+    }
+
+    #[test]
+    fn test_parse_ipv6() {
+        let cmd = parse_command(
+            "announce flowspec destination 2001:db8::/32 next-header =icmpv6 flow-label =5 then discard",
+        )
+        .unwrap();
+        assert_eq!(cmd.flowspec.afi, Afi::Ipv6);
+        assert_eq!(
+            cmd.flowspec.components[0],
+            Component::DestinationPrefixV6(PrefixV6 {
+                length: 32,
+                offset: 0,
+                pattern: vec![0x20, 0x01, 0x0d, 0xb8],
+            })
+        );
+
+        // Host bits beyond the prefix are cleared
+        let p = parse_prefix_v6("2001:db8:ffff::/33").unwrap();
+        assert_eq!(p.pattern, vec![0x20, 0x01, 0x0d, 0xb8, 0x80]);
+
+        // Offset form: bits 64..104 of the address
+        let p = parse_prefix_v6("::1234:5678:9a00:0/104/64").unwrap();
+        assert_eq!((p.length, p.offset), (104, 64));
+        assert_eq!(p.pattern, vec![0x12, 0x34, 0x56, 0x78, 0x9a]);
+
+        assert!(parse_prefix_v6("2001:db8::/129").is_err());
+        assert!(parse_prefix_v6("2001:db8::/32/40").is_err());
+        assert!(parse_command(
+            "announce flowspec source 10.0.0.0/8 destination 2001:db8::/32 then discard"
+        )
+        .is_err());
+        // No prefix: IPv4
+        assert_eq!(
+            parse_command("announce flowspec destination-port =80 then discard")
+                .unwrap()
+                .flowspec
+                .afi,
+            Afi::Ipv4
+        );
     }
 
     #[test]

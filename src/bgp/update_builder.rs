@@ -6,9 +6,9 @@
 use deku::DekuContainerWrite;
 
 use super::flowspec::{
-    BitmaskMatch, Component, ComponentType, FlowSpecNlri, NumericMatch, TrafficAction,
+    BitmaskMatch, Component, ComponentType, FlowSpecNlri, NumericMatch, PrefixV6, TrafficAction,
 };
-use super::Prefix;
+use super::{Afi, Prefix};
 
 /// Path attribute type codes
 const ATTR_ORIGIN: u8 = 1;
@@ -18,9 +18,15 @@ const ATTR_MP_REACH_NLRI: u8 = 14;
 const ATTR_MP_UNREACH_NLRI: u8 = 15;
 const ATTR_EXTENDED_COMMUNITIES: u8 = 16;
 
-/// AFI/SAFI for IPv4 FlowSpec
-const AFI_IPV4: u16 = 1;
+/// SAFI for FlowSpec
 const SAFI_FLOWSPEC: u8 = 133;
+
+/// AFI of the NLRIs carried in one MP attribute (they must all share it)
+fn afi_of(nlris: &[&FlowSpecNlri]) -> u16 {
+    let afi = nlris.first().map(|n| n.afi).unwrap_or(Afi::Ipv4);
+    debug_assert!(nlris.iter().all(|n| n.afi == afi));
+    afi as u16
+}
 
 /// UPDATE message builder
 pub struct UpdateBuilder {
@@ -126,8 +132,8 @@ fn build_local_pref_attr() -> Vec<u8> {
 fn build_mp_reach_nlri(nlris: &[&FlowSpecNlri]) -> Vec<u8> {
     let mut value = Vec::new();
 
-    // AFI (2 bytes): IPv4 = 1
-    value.extend_from_slice(&AFI_IPV4.to_be_bytes());
+    // AFI (2 bytes)
+    value.extend_from_slice(&afi_of(nlris).to_be_bytes());
 
     // SAFI (1 byte): FlowSpec = 133
     value.push(SAFI_FLOWSPEC);
@@ -166,8 +172,8 @@ fn build_mp_reach_nlri(nlris: &[&FlowSpecNlri]) -> Vec<u8> {
 fn build_mp_unreach_nlri(nlris: &[&FlowSpecNlri]) -> Vec<u8> {
     let mut value = Vec::new();
 
-    // AFI (2 bytes): IPv4 = 1
-    value.extend_from_slice(&AFI_IPV4.to_be_bytes());
+    // AFI (2 bytes)
+    value.extend_from_slice(&afi_of(nlris).to_be_bytes());
 
     // SAFI (1 byte): FlowSpec = 133
     value.push(SAFI_FLOWSPEC);
@@ -227,7 +233,7 @@ fn build_extended_communities(actions: &[&TrafficAction]) -> Vec<u8> {
 }
 
 /// Encode a FlowSpec NLRI to bytes (length + components)
-fn encode_flowspec_nlri(nlri: &FlowSpecNlri) -> Vec<u8> {
+pub fn encode_flowspec_nlri(nlri: &FlowSpecNlri) -> Vec<u8> {
     let mut components_bytes = Vec::new();
 
     // Sort components by type number (RFC 5575 requirement)
@@ -259,6 +265,8 @@ fn encode_component(component: &Component) -> Vec<u8> {
     match component {
         Component::DestinationPrefix(prefix) => encode_prefix_component(ComponentType::DestinationPrefix, prefix),
         Component::SourcePrefix(prefix) => encode_prefix_component(ComponentType::SourcePrefix, prefix),
+        Component::DestinationPrefixV6(prefix) => encode_prefix_v6_component(ComponentType::DestinationPrefix, prefix),
+        Component::SourcePrefixV6(prefix) => encode_prefix_v6_component(ComponentType::SourcePrefix, prefix),
         Component::IpProtocol(matches) => encode_numeric_component(ComponentType::IpProtocol, matches),
         Component::Port(matches) => encode_numeric_component(ComponentType::Port, matches),
         Component::DestinationPort(matches) => encode_numeric_component(ComponentType::DestinationPort, matches),
@@ -269,6 +277,7 @@ fn encode_component(component: &Component) -> Vec<u8> {
         Component::PacketLength(matches) => encode_numeric_component(ComponentType::PacketLength, matches),
         Component::Dscp(matches) => encode_numeric_component(ComponentType::Dscp, matches),
         Component::Fragment(matches) => encode_bitmask_component(ComponentType::Fragment, matches),
+        Component::FlowLabel(matches) => encode_numeric_component(ComponentType::FlowLabel, matches),
     }
 }
 
@@ -277,6 +286,13 @@ fn encode_prefix_component(ctype: ComponentType, prefix: &Prefix) -> Vec<u8> {
     let mut bytes = vec![ctype as u8];
     bytes.push(prefix.length);
     bytes.extend(&prefix.prefix);
+    bytes
+}
+
+/// Encode an IPv6 prefix component: type, length, offset, pattern
+fn encode_prefix_v6_component(ctype: ComponentType, prefix: &PrefixV6) -> Vec<u8> {
+    let mut bytes = vec![ctype as u8, prefix.length, prefix.offset];
+    bytes.extend(&prefix.pattern);
     bytes
 }
 
@@ -426,6 +442,7 @@ mod tests {
     #[test]
     fn test_encode_flowspec_nlri() {
         let nlri = FlowSpecNlri {
+            afi: Afi::Ipv4,
             components: vec![Component::DestinationPort(vec![NumericMatch {
                 op: NumericOp {
                     end: true,
@@ -447,6 +464,7 @@ mod tests {
     #[test]
     fn test_build_update_announce() {
         let nlri = FlowSpecNlri {
+            afi: Afi::Ipv4,
             components: vec![Component::DestinationPort(vec![NumericMatch {
                 op: NumericOp {
                     end: true,
@@ -478,6 +496,7 @@ mod tests {
     #[test]
     fn test_build_update_withdraw() {
         let nlri = FlowSpecNlri {
+            afi: Afi::Ipv4,
             components: vec![Component::SourcePrefix(Prefix {
                 length: 24,
                 prefix: vec![10, 0, 0],
@@ -490,6 +509,27 @@ mod tests {
 
         // Should have MP_UNREACH_NLRI
         assert!(bytes.len() > 4);
+    }
+
+    #[test]
+    fn test_ipv6_nlri_roundtrip_and_afi() {
+        let nlri = FlowSpecNlri {
+            afi: Afi::Ipv6,
+            components: vec![Component::DestinationPrefixV6(PrefixV6 {
+                length: 32,
+                offset: 0,
+                pattern: vec![0x20, 0x01, 0x0d, 0xb8],
+            })],
+        };
+        let bytes = encode_flowspec_nlri(&nlri);
+        assert_eq!(bytes, vec![0x07, 0x01, 0x20, 0x00, 0x20, 0x01, 0x0d, 0xb8]);
+        assert_eq!(FlowSpecNlri::parse(&bytes, Afi::Ipv6).unwrap().0, nlri);
+
+        let mut builder = UpdateBuilder::new();
+        builder.withdraw(nlri);
+        let update = builder.build();
+        // withdrawn_len(2) attr_len(2) flags type len, then AFI = 2
+        assert_eq!(&update[7..10], &[0x00, 0x02, 0x85]);
     }
 
     #[test]
