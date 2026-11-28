@@ -1,18 +1,51 @@
-//! FlowSpec command DSL parser (ExaBGP-compatible syntax)
+//! FlowSpec command syntax (modelled on ExaBGP's)
 //!
-//! Example commands:
 //! ```text
 //! announce flowspec source 10.0.0.0/24 destination-port =80 protocol =tcp then discard
 //! withdraw flowspec source 10.0.0.0/24 destination-port =80 protocol =tcp
+//! refresh
 //! shutdown
 //! ```
+//!
+//! `refresh` asks the peer to send its FlowSpec routes again.
+//!
+//! Numeric fields (`protocol`, `port`, `destination-port`, `source-port`,
+//! `icmp-type`, `icmp-code`, `packet-length`, `dscp`, `flow-label`) take one
+//! value or a bracketed list of alternatives. A value is one or more terms
+//! joined by `&` (AND); a term is `=`, `!=`, `<`, `<=`, `>`, `>=` and a
+//! number:
+//!
+//! ```text
+//! destination-port =80
+//! destination-port >=1024&<=2000
+//! destination-port [ =80 =443 >=8000&<=8080 ]
+//! protocol !=tcp
+//! ```
+//!
+//! Bitmask fields (`tcp-flags`, `fragment`) work the same way with flag
+//! names. A term is names joined by `+`. Plain, it matches if any of them
+//! is set; with `=` if all are set; with `!` if none is set; with `!=` if at
+//! least one is clear:
+//!
+//! ```text
+//! tcp-flags syn                  SYN set
+//! tcp-flags =syn+ack             SYN and ACK set
+//! tcp-flags =syn&!ack            SYN set and ACK clear
+//! tcp-flags [ syn rst ]          SYN or RST set
+//! fragment [ first-fragment last-fragment ]
+//! fragment not-a-fragment
+//! ```
+//!
+//! [`FlowSpecNlri`]'s `Display` prints a rule in this same syntax.
 
 use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use super::flowspec::{
-    BitmaskMatch, BitmaskOp, Component, FlowSpecNlri, NumericMatch, NumericOp, TrafficAction,
+    BitmaskMatch, BitmaskOp, Component, FlowSpecNlri, NumericMatch, NumericOp, PrefixV6,
+    TrafficAction,
 };
-use super::Prefix;
+use super::{Afi, Prefix, IPV6_MAX_PREFIX_LEN};
 
 /// Command received from the pipe - can be FlowSpec or control command
 #[derive(Debug, Clone)]
@@ -21,6 +54,8 @@ pub enum PipeCommand {
     FlowSpec(Command),
     /// Graceful shutdown - sends NOTIFICATION and closes session
     Shutdown,
+    /// Ask the peer to send its FlowSpec routes again (ROUTE-REFRESH)
+    Refresh,
 }
 
 /// Command operation type
@@ -39,11 +74,13 @@ pub struct Command {
 }
 
 /// Parse error
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
     EmptyInput,
     UnknownCommand(String),
     MissingFlowspecKeyword,
+    NoComponents,
+    DuplicateField(String),
     InvalidPrefix(String),
     InvalidProtocol(String),
     InvalidTcpFlags(String),
@@ -51,6 +88,7 @@ pub enum ParseError {
     InvalidAction(String),
     MissingValue(String),
     InvalidNumber(String),
+    OutOfRange(String),
     UnknownField(String),
 }
 
@@ -60,6 +98,8 @@ impl fmt::Display for ParseError {
             ParseError::EmptyInput => write!(f, "empty input"),
             ParseError::UnknownCommand(s) => write!(f, "unknown command: {}", s),
             ParseError::MissingFlowspecKeyword => write!(f, "missing 'flowspec' keyword"),
+            ParseError::NoComponents => write!(f, "rule has no match fields"),
+            ParseError::DuplicateField(s) => write!(f, "field given twice: {}", s),
             ParseError::InvalidPrefix(s) => write!(f, "invalid prefix: {}", s),
             ParseError::InvalidProtocol(s) => write!(f, "invalid protocol: {}", s),
             ParseError::InvalidTcpFlags(s) => write!(f, "invalid tcp flags: {}", s),
@@ -67,12 +107,96 @@ impl fmt::Display for ParseError {
             ParseError::InvalidAction(s) => write!(f, "invalid action: {}", s),
             ParseError::MissingValue(s) => write!(f, "missing value for: {}", s),
             ParseError::InvalidNumber(s) => write!(f, "invalid number: {}", s),
+            ParseError::OutOfRange(s) => write!(f, "value out of range: {}", s),
             ParseError::UnknownField(s) => write!(f, "unknown field: {}", s),
         }
     }
 }
 
 impl std::error::Error for ParseError {}
+
+/// A numeric match field: keyword, largest value, how values are encoded
+struct NumericField {
+    name: &'static str,
+    max: u64,
+    /// Fixed value width as operator length code, or `None` for the
+    /// smallest that fits
+    width: Option<u8>,
+    /// Symbolic names accepted in place of a number
+    names: &'static [(&'static str, u64)],
+    build: fn(Vec<NumericMatch>) -> Component,
+}
+
+const PROTOCOL_NAMES: &[(&str, u64)] = &[
+    ("icmp", 1),
+    ("tcp", 6),
+    ("udp", 17),
+    ("gre", 47),
+    ("esp", 50),
+    ("ah", 51),
+    ("icmpv6", 58),
+    ("ipv6-icmp", 58),
+    ("sctp", 132),
+];
+
+const NUMERIC_FIELDS: &[NumericField] = &[
+    NumericField { name: "protocol", max: 0xFF, width: None, names: PROTOCOL_NAMES, build: Component::IpProtocol },
+    NumericField { name: "next-header", max: 0xFF, width: None, names: PROTOCOL_NAMES, build: Component::IpProtocol },
+    NumericField { name: "port", max: 0xFFFF, width: None, names: &[], build: Component::Port },
+    NumericField { name: "destination-port", max: 0xFFFF, width: None, names: &[], build: Component::DestinationPort },
+    NumericField { name: "source-port", max: 0xFFFF, width: None, names: &[], build: Component::SourcePort },
+    NumericField { name: "icmp-type", max: 0xFF, width: None, names: &[], build: Component::IcmpType },
+    NumericField { name: "icmp-code", max: 0xFF, width: None, names: &[], build: Component::IcmpCode },
+    NumericField { name: "packet-length", max: 0xFFFF, width: None, names: &[], build: Component::PacketLength },
+    NumericField { name: "dscp", max: 0x3F, width: None, names: &[], build: Component::Dscp },
+    // "SHOULD be encoded as 4-octet quantities" (RFC 8956 Section 3.7)
+    NumericField { name: "flow-label", max: 0xF_FFFF, width: Some(2), names: &[], build: Component::FlowLabel },
+];
+
+/// A bitmask match field: keyword, flag names, error constructor
+struct BitmaskField {
+    name: &'static str,
+    flags: &'static [(&'static str, u64)],
+    /// Names standing for a whole term: (name, not, match, value)
+    aliases: &'static [(&'static str, bool, bool, u64)],
+    invalid: fn(String) -> ParseError,
+    build: fn(Vec<BitmaskMatch>) -> Component,
+}
+
+const TCP_FLAGS: BitmaskField = BitmaskField {
+    name: "tcp-flags",
+    flags: &[
+        ("fin", 0x01),
+        ("syn", 0x02),
+        ("rst", 0x04),
+        ("psh", 0x08),
+        ("push", 0x08),
+        ("ack", 0x10),
+        ("urg", 0x20),
+        ("urgent", 0x20),
+        ("ece", 0x40),
+        ("cwr", 0x80),
+    ],
+    aliases: &[],
+    invalid: ParseError::InvalidTcpFlags,
+    build: Component::TcpFlags,
+};
+
+const FRAGMENT: BitmaskField = BitmaskField {
+    name: "fragment",
+    flags: &[
+        ("dont-fragment", 0x01),
+        ("is-fragment", 0x02),
+        ("first-fragment", 0x04),
+        ("last-fragment", 0x08),
+    ],
+    // An unfragmented packet is none of: later fragment, first, last
+    aliases: &[("not-a-fragment", true, false, 0x0E)],
+    invalid: ParseError::InvalidFragment,
+    build: Component::Fragment,
+};
+
+const BITMASK_FIELDS: &[&BitmaskField] = &[&TCP_FLAGS, &FRAGMENT];
 
 /// Parse a pipe command (FlowSpec or control command)
 pub fn parse_pipe_command(line: &str) -> Result<PipeCommand, ParseError> {
@@ -81,19 +205,11 @@ pub fn parse_pipe_command(line: &str) -> Result<PipeCommand, ParseError> {
         return Err(ParseError::EmptyInput);
     }
 
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    if tokens.is_empty() {
-        return Err(ParseError::EmptyInput);
+    match line.split_whitespace().next().map(str::to_lowercase).as_deref() {
+        Some("shutdown") | Some("stop") => Ok(PipeCommand::Shutdown),
+        Some("refresh") => Ok(PipeCommand::Refresh),
+        _ => parse_command(line).map(PipeCommand::FlowSpec),
     }
-
-    // Check for control commands first
-    match tokens[0].to_lowercase().as_str() {
-        "shutdown" | "stop" => return Ok(PipeCommand::Shutdown),
-        _ => {}
-    }
-
-    // Otherwise, parse as FlowSpec command
-    parse_command(line).map(PipeCommand::FlowSpec)
 }
 
 /// Parse a command line into a Command struct
@@ -103,175 +219,348 @@ pub fn parse_command(line: &str) -> Result<Command, ParseError> {
         return Err(ParseError::EmptyInput);
     }
 
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    if tokens.is_empty() {
-        return Err(ParseError::EmptyInput);
-    }
+    // Brackets are tokens of their own however they are spaced
+    let spaced = line.to_lowercase().replace('[', " [ ").replace(']', " ] ");
+    let tokens: Vec<&str> = spaced.split_whitespace().collect();
 
-    // Parse operation
-    let operation = match tokens[0].to_lowercase().as_str() {
-        "announce" => Operation::Announce,
-        "withdraw" => Operation::Withdraw,
-        other => return Err(ParseError::UnknownCommand(other.to_string())),
+    let operation = match tokens.first().copied() {
+        Some("announce") => Operation::Announce,
+        Some("withdraw") => Operation::Withdraw,
+        Some(other) => return Err(ParseError::UnknownCommand(other.to_string())),
+        None => return Err(ParseError::EmptyInput),
     };
-
-    // Expect "flowspec" keyword
-    if tokens.len() < 2 || tokens[1].to_lowercase() != "flowspec" {
+    if tokens.get(1) != Some(&"flowspec") {
         return Err(ParseError::MissingFlowspecKeyword);
     }
 
-    // Parse match fields and action
-    let mut components = Vec::new();
-    let mut action = None;
-    let mut i = 2;
-
-    while i < tokens.len() {
-        let token = tokens[i].to_lowercase();
-
-        if token == "then" {
-            // Parse action
-            i += 1;
-            if i >= tokens.len() {
-                return Err(ParseError::MissingValue("then".to_string()));
-            }
-            action = Some(parse_action(&tokens[i..])?);
-            break;
-        }
-
-        match token.as_str() {
-            "source" => {
-                i += 1;
-                if i >= tokens.len() {
-                    return Err(ParseError::MissingValue("source".to_string()));
-                }
-                let prefix = parse_prefix(tokens[i])?;
-                components.push(Component::SourcePrefix(prefix));
-            }
-            "destination" => {
-                i += 1;
-                if i >= tokens.len() {
-                    return Err(ParseError::MissingValue("destination".to_string()));
-                }
-                let prefix = parse_prefix(tokens[i])?;
-                components.push(Component::DestinationPrefix(prefix));
-            }
-            "protocol" => {
-                i += 1;
-                if i >= tokens.len() {
-                    return Err(ParseError::MissingValue("protocol".to_string()));
-                }
-                let m = parse_protocol(tokens[i])?;
-                components.push(Component::IpProtocol(vec![m]));
-            }
-            "destination-port" => {
-                i += 1;
-                if i >= tokens.len() {
-                    return Err(ParseError::MissingValue("destination-port".to_string()));
-                }
-                let m = parse_numeric_value(tokens[i])?;
-                // Check if we already have a destination-port component to add to
-                if let Some(Component::DestinationPort(ref mut matches)) = components
-                    .iter_mut()
-                    .find(|c| matches!(c, Component::DestinationPort(_)))
-                {
-                    matches.push(m);
-                } else {
-                    components.push(Component::DestinationPort(vec![m]));
-                }
-            }
-            "source-port" => {
-                i += 1;
-                if i >= tokens.len() {
-                    return Err(ParseError::MissingValue("source-port".to_string()));
-                }
-                let m = parse_numeric_value(tokens[i])?;
-                if let Some(Component::SourcePort(ref mut matches)) = components
-                    .iter_mut()
-                    .find(|c| matches!(c, Component::SourcePort(_)))
-                {
-                    matches.push(m);
-                } else {
-                    components.push(Component::SourcePort(vec![m]));
-                }
-            }
-            "port" => {
-                i += 1;
-                if i >= tokens.len() {
-                    return Err(ParseError::MissingValue("port".to_string()));
-                }
-                let m = parse_numeric_value(tokens[i])?;
-                if let Some(Component::Port(ref mut matches)) = components
-                    .iter_mut()
-                    .find(|c| matches!(c, Component::Port(_)))
-                {
-                    matches.push(m);
-                } else {
-                    components.push(Component::Port(vec![m]));
-                }
-            }
-            "tcp-flags" => {
-                i += 1;
-                let (flags, consumed) = parse_bracketed_flags(&tokens[i..])?;
-                components.push(Component::TcpFlags(flags));
-                i += consumed - 1; // -1 because we increment at end of loop
-            }
-            "packet-length" => {
-                i += 1;
-                if i >= tokens.len() {
-                    return Err(ParseError::MissingValue("packet-length".to_string()));
-                }
-                let m = parse_numeric_value(tokens[i])?;
-                if let Some(Component::PacketLength(ref mut matches)) = components
-                    .iter_mut()
-                    .find(|c| matches!(c, Component::PacketLength(_)))
-                {
-                    matches.push(m);
-                } else {
-                    components.push(Component::PacketLength(vec![m]));
-                }
-            }
-            "icmp-type" => {
-                i += 1;
-                if i >= tokens.len() {
-                    return Err(ParseError::MissingValue("icmp-type".to_string()));
-                }
-                let m = parse_numeric_value(tokens[i])?;
-                components.push(Component::IcmpType(vec![m]));
-            }
-            "icmp-code" => {
-                i += 1;
-                if i >= tokens.len() {
-                    return Err(ParseError::MissingValue("icmp-code".to_string()));
-                }
-                let m = parse_numeric_value(tokens[i])?;
-                components.push(Component::IcmpCode(vec![m]));
-            }
-            "dscp" => {
-                i += 1;
-                if i >= tokens.len() {
-                    return Err(ParseError::MissingValue("dscp".to_string()));
-                }
-                let m = parse_numeric_value(tokens[i])?;
-                components.push(Component::Dscp(vec![m]));
-            }
-            "fragment" => {
-                i += 1;
-                let (frags, consumed) = parse_bracketed_fragment(&tokens[i..])?;
-                components.push(Component::Fragment(frags));
-                i += consumed - 1;
-            }
-            other => {
-                return Err(ParseError::UnknownField(other.to_string()));
-            }
-        }
-
-        i += 1;
-    }
+    let (flowspec, rest) = parse_match(&tokens[2..])?;
+    let action = match rest {
+        [] => None,
+        [_then] => return Err(ParseError::MissingValue("then".to_string())),
+        [_then, action @ ..] => Some(parse_action(action)?),
+    };
 
     Ok(Command {
         operation,
-        flowspec: FlowSpecNlri { components },
+        flowspec,
         action,
+    })
+}
+
+/// Parse match fields up to `then` or the end; returns what follows
+fn parse_match<'a, 'b>(
+    mut tokens: &'a [&'b str],
+) -> Result<(FlowSpecNlri, &'a [&'b str]), ParseError> {
+    let mut components: Vec<Component> = Vec::new();
+
+    while let Some((&field, rest)) = tokens.split_first() {
+        if field == "then" {
+            break;
+        }
+
+        let component = if field == "source" || field == "destination" {
+            let (&value, rest) = rest
+                .split_first()
+                .filter(|(value, _)| **value != "then")
+                .ok_or_else(|| ParseError::MissingValue(field.to_string()))?;
+            tokens = rest;
+            match (field, value.contains(':')) {
+                ("source", false) => Component::SourcePrefix(parse_prefix(value)?),
+                ("source", true) => Component::SourcePrefixV6(parse_prefix_v6(value)?),
+                (_, false) => Component::DestinationPrefix(parse_prefix(value)?),
+                (_, true) => Component::DestinationPrefixV6(parse_prefix_v6(value)?),
+            }
+        } else if let Some(spec) = NUMERIC_FIELDS.iter().find(|f| f.name == field) {
+            let (values, rest) = take_values(field, rest)?;
+            tokens = rest;
+            (spec.build)(parse_numeric_values(spec, values)?)
+        } else if let Some(spec) = BITMASK_FIELDS.iter().find(|f| f.name == field) {
+            let (values, rest) = take_values(field, rest)?;
+            tokens = rest;
+            (spec.build)(parse_bitmask_values(spec, values)?)
+        } else {
+            return Err(ParseError::UnknownField(field.to_string()));
+        };
+
+        // Repeating a numeric or bitmask field adds alternatives (OR)
+        match components
+            .iter_mut()
+            .find(|c| c.type_code() == component.type_code())
+        {
+            None => components.push(component),
+            Some(existing) => merge(existing, component)
+                .map_err(|_| ParseError::DuplicateField(field.to_string()))?,
+        }
+    }
+
+    if components.is_empty() {
+        // Would match every packet; ask for 0.0.0.0/0 explicitly instead
+        return Err(ParseError::NoComponents);
+    }
+
+    // The address family follows the prefixes; a rule without any is IPv4
+    let is_v6 = |c: &Component| {
+        matches!(
+            c,
+            Component::DestinationPrefixV6(_) | Component::SourcePrefixV6(_) | Component::FlowLabel(_)
+        )
+    };
+    let is_v4 = |c: &Component| {
+        matches!(
+            c,
+            Component::DestinationPrefix(_) | Component::SourcePrefix(_)
+        )
+    };
+    let afi = if components.iter().any(is_v6) {
+        if components.iter().any(is_v4) {
+            return Err(ParseError::InvalidPrefix(
+                "IPv4 and IPv6 components in one rule".to_string(),
+            ));
+        }
+        Afi::Ipv6
+    } else {
+        Afi::Ipv4
+    };
+
+    // Wire order, so the text form and the encoding agree
+    components.sort_by_key(Component::type_code);
+    fix_end_bits(&mut components);
+
+    Ok((FlowSpecNlri { afi, components }, tokens))
+}
+
+/// Append the matches of `new` to `existing` (same component type)
+fn merge(existing: &mut Component, new: Component) -> Result<(), ()> {
+    use Component::*;
+    match (existing, new) {
+        (IpProtocol(a), IpProtocol(b))
+        | (Port(a), Port(b))
+        | (DestinationPort(a), DestinationPort(b))
+        | (SourcePort(a), SourcePort(b))
+        | (IcmpType(a), IcmpType(b))
+        | (IcmpCode(a), IcmpCode(b))
+        | (PacketLength(a), PacketLength(b))
+        | (Dscp(a), Dscp(b))
+        | (FlowLabel(a), FlowLabel(b)) => a.extend(b),
+        (TcpFlags(a), TcpFlags(b)) | (Fragment(a), Fragment(b)) => a.extend(b),
+        // A second prefix for the same direction is a contradiction
+        _ => return Err(()),
+    }
+    Ok(())
+}
+
+/// Set the end-of-list bit on the last match of each component only
+fn fix_end_bits(components: &mut [Component]) {
+    use Component::*;
+    for component in components {
+        match component {
+            IpProtocol(m) | Port(m) | DestinationPort(m) | SourcePort(m) | IcmpType(m)
+            | IcmpCode(m) | PacketLength(m) | Dscp(m) | FlowLabel(m) => {
+                let last = m.len().saturating_sub(1);
+                for (i, entry) in m.iter_mut().enumerate() {
+                    entry.op.end = i == last;
+                }
+            }
+            TcpFlags(m) | Fragment(m) => {
+                let last = m.len().saturating_sub(1);
+                for (i, entry) in m.iter_mut().enumerate() {
+                    entry.op.end = i == last;
+                }
+            }
+            DestinationPrefix(_) | SourcePrefix(_) | DestinationPrefixV6(_)
+            | SourcePrefixV6(_) => {}
+        }
+    }
+}
+
+/// Take a field's value: one token, or the tokens between `[` and `]`
+fn take_values<'a, 'b>(
+    field: &str,
+    tokens: &'a [&'b str],
+) -> Result<(&'a [&'b str], &'a [&'b str]), ParseError> {
+    let missing = || ParseError::MissingValue(field.to_string());
+
+    match tokens.split_first() {
+        None => Err(missing()),
+        Some((&"[", rest)) => {
+            let close = rest.iter().position(|t| *t == "]").ok_or_else(missing)?;
+            if close == 0 {
+                return Err(missing());
+            }
+            Ok((&rest[..close], &rest[close + 1..]))
+        }
+        Some((&"]", _)) | Some((&"then", _)) => Err(missing()),
+        Some(_) => Ok((&tokens[..1], &tokens[1..])),
+    }
+}
+
+/// Parse numeric alternatives; each is terms joined by `&`
+fn parse_numeric_values(
+    field: &NumericField,
+    values: &[&str],
+) -> Result<Vec<NumericMatch>, ParseError> {
+    let mut matches = Vec::new();
+
+    for value in values {
+        for (i, term) in value.split('&').enumerate() {
+            let (lt, gt, eq, operand) = match term {
+                "true" => (true, true, true, "0"),
+                "false" => (false, false, false, "0"),
+                _ => {
+                    let (lt, gt, eq, rest) = split_operator(term);
+                    (lt, gt, eq, rest)
+                }
+            };
+
+            let number = match field.names.iter().find(|(name, _)| *name == operand) {
+                Some((_, number)) => *number,
+                None => operand.parse::<u64>().map_err(|_| {
+                    if field.names.is_empty() {
+                        ParseError::InvalidNumber(term.to_string())
+                    } else {
+                        ParseError::InvalidProtocol(term.to_string())
+                    }
+                })?,
+            };
+            if number > field.max {
+                return Err(ParseError::OutOfRange(format!(
+                    "{} {} (maximum {})",
+                    field.name, number, field.max
+                )));
+            }
+
+            let len = field.width.unwrap_or(match number {
+                0..=0xFF => 0,
+                0x100..=0xFFFF => 1,
+                _ => 2,
+            });
+            matches.push(NumericMatch {
+                op: NumericOp {
+                    end: false,
+                    and: i > 0,
+                    len,
+                    reserved: false,
+                    lt,
+                    gt,
+                    eq,
+                },
+                value: number,
+            });
+        }
+    }
+
+    Ok(matches)
+}
+
+/// Split a comparison operator off a term: (lt, gt, eq, operand).
+/// No operator means equality.
+fn split_operator(term: &str) -> (bool, bool, bool, &str) {
+    const OPERATORS: &[(&str, (bool, bool, bool))] = &[
+        (">=", (false, true, true)),
+        ("<=", (true, false, true)),
+        ("!=", (true, true, false)),
+        (">", (false, true, false)),
+        ("<", (true, false, false)),
+        ("=", (false, false, true)),
+    ];
+    for (symbol, (lt, gt, eq)) in OPERATORS {
+        if let Some(rest) = term.strip_prefix(symbol) {
+            return (*lt, *gt, *eq, rest);
+        }
+    }
+    (false, false, true, term)
+}
+
+/// Parse bitmask alternatives; each is terms joined by `&`, a term being
+/// an optional `!` and/or `=` and flag names joined by `+`
+fn parse_bitmask_values(
+    field: &BitmaskField,
+    values: &[&str],
+) -> Result<Vec<BitmaskMatch>, ParseError> {
+    let mut matches = Vec::new();
+
+    for value in values {
+        for (i, term) in value.split('&').enumerate() {
+            let (not, match_, bits) =
+                match field.aliases.iter().find(|(name, ..)| *name == term) {
+                    Some((_, not, match_, bits)) => (*not, *match_, *bits),
+                    None => {
+                        let (not, rest) = match term.strip_prefix('!') {
+                            Some(rest) => (true, rest),
+                            None => (false, term),
+                        };
+                        let (match_, rest) = match rest.strip_prefix('=') {
+                            Some(rest) => (true, rest),
+                            None => (false, rest),
+                        };
+                        let mut bits = 0;
+                        for name in rest.split('+') {
+                            bits |= parse_flag(field, name)
+                                .ok_or_else(|| (field.invalid)(term.to_string()))?;
+                        }
+                        (not, match_, bits)
+                    }
+                };
+
+            matches.push(BitmaskMatch {
+                op: BitmaskOp {
+                    end: false,
+                    and: i > 0,
+                    len: if bits > 0xFF { 1 } else { 0 },
+                    reserved: 0,
+                    not,
+                    match_,
+                },
+                value: bits,
+            });
+        }
+    }
+
+    Ok(matches)
+}
+
+/// A flag by name, or raw bits as `0x..`
+fn parse_flag(field: &BitmaskField, name: &str) -> Option<u64> {
+    if let Some((_, bits)) = field.flags.iter().find(|(flag, _)| *flag == name) {
+        return Some(*bits);
+    }
+    let hex = name.strip_prefix("0x")?;
+    u64::from_str_radix(hex, 16).ok().filter(|bits| *bits <= 0xFFFF)
+}
+
+/// Parse an IPv6 prefix: "2001:db8::/32", or "addr/length/offset" to match
+/// only address bits `offset..length` (RFC 8956 Section 3.1)
+fn parse_prefix_v6(s: &str) -> Result<PrefixV6, ParseError> {
+    let invalid = || ParseError::InvalidPrefix(s.to_string());
+
+    let mut parts = s.split('/');
+    let addr: Ipv6Addr = parts.next().ok_or_else(invalid)?.parse().map_err(|_| invalid())?;
+    let length: u8 = parts.next().ok_or_else(invalid)?.parse().map_err(|_| invalid())?;
+    let offset: u8 = match parts.next() {
+        Some(o) => o.parse().map_err(|_| invalid())?,
+        None => 0,
+    };
+    let match_all = length == 0 && offset == 0;
+    if parts.next().is_some()
+        || length > IPV6_MAX_PREFIX_LEN
+        || (offset >= length && !match_all)
+    {
+        return Err(invalid());
+    }
+
+    // Left-align bits offset..length and clear everything after them
+    let bits = (length - offset) as u32;
+    let aligned = u128::from(addr).checked_shl(offset as u32).unwrap_or(0);
+    let masked = match bits {
+        0 => 0,
+        bits => aligned & (u128::MAX << (128 - bits)),
+    };
+    let pattern = masked.to_be_bytes()[..PrefixV6::pattern_len(length, offset)].to_vec();
+
+    Ok(PrefixV6 {
+        length,
+        offset,
+        pattern,
     })
 }
 
@@ -285,6 +574,9 @@ fn parse_prefix(s: &str) -> Result<Prefix, ParseError> {
     let length: u8 = parts[1]
         .parse()
         .map_err(|_| ParseError::InvalidPrefix(s.to_string()))?;
+    if length > super::IPV4_MAX_PREFIX_LEN {
+        return Err(ParseError::InvalidPrefix(s.to_string()));
+    }
 
     let octets: Vec<&str> = parts[0].split('.').collect();
     if octets.len() != 4 {
@@ -292,7 +584,7 @@ fn parse_prefix(s: &str) -> Result<Prefix, ParseError> {
     }
 
     let mut prefix_bytes = Vec::new();
-    let bytes_needed = (length as usize + 7) / 8;
+    let bytes_needed = (length as usize).div_ceil(8);
 
     for (i, octet) in octets.iter().enumerate() {
         if i >= bytes_needed {
@@ -308,264 +600,6 @@ fn parse_prefix(s: &str) -> Result<Prefix, ParseError> {
         length,
         prefix: prefix_bytes,
     })
-}
-
-/// Parse a protocol value (e.g., "=tcp", "=udp", "=6")
-fn parse_protocol(s: &str) -> Result<NumericMatch, ParseError> {
-    let s = s.trim_start_matches('=');
-
-    let value = match s.to_lowercase().as_str() {
-        "tcp" => 6,
-        "udp" => 17,
-        "icmp" => 1,
-        "gre" => 47,
-        "esp" => 50,
-        "ah" => 51,
-        "sctp" => 132,
-        _ => s
-            .parse::<u64>()
-            .map_err(|_| ParseError::InvalidProtocol(s.to_string()))?,
-    };
-
-    Ok(NumericMatch {
-        op: NumericOp {
-            end: true,
-            and: false,
-            len: 0, // 1 byte
-            reserved: false,
-            lt: false,
-            gt: false,
-            eq: true,
-        },
-        value,
-    })
-}
-
-/// Parse a numeric value with operator (e.g., "=80", ">=1024", ">1500")
-fn parse_numeric_value(s: &str) -> Result<NumericMatch, ParseError> {
-    let (op, value_str) = parse_operator(s)?;
-
-    let value: u64 = value_str
-        .parse()
-        .map_err(|_| ParseError::InvalidNumber(value_str.to_string()))?;
-
-    // Determine length based on value
-    let len = if value <= 0xFF {
-        0 // 1 byte
-    } else if value <= 0xFFFF {
-        1 // 2 bytes
-    } else if value <= 0xFFFFFFFF {
-        2 // 4 bytes
-    } else {
-        3 // 8 bytes
-    };
-
-    Ok(NumericMatch {
-        op: NumericOp {
-            end: true,
-            and: false,
-            len,
-            reserved: false,
-            lt: op.0,
-            gt: op.1,
-            eq: op.2,
-        },
-        value,
-    })
-}
-
-/// Parse operator prefix, returns (lt, gt, eq) and remaining string
-fn parse_operator(s: &str) -> Result<((bool, bool, bool), &str), ParseError> {
-    if let Some(rest) = s.strip_prefix(">=") {
-        Ok(((false, true, true), rest))
-    } else if let Some(rest) = s.strip_prefix("<=") {
-        Ok(((true, false, true), rest))
-    } else if let Some(rest) = s.strip_prefix('>') {
-        Ok(((false, true, false), rest))
-    } else if let Some(rest) = s.strip_prefix('<') {
-        Ok(((true, false, false), rest))
-    } else if let Some(rest) = s.strip_prefix('=') {
-        Ok(((false, false, true), rest))
-    } else {
-        // Default to equals
-        Ok(((false, false, true), s))
-    }
-}
-
-/// Parse bracketed TCP flags (e.g., "[ syn ]" or "[ syn ack ]")
-fn parse_bracketed_flags(tokens: &[&str]) -> Result<(Vec<BitmaskMatch>, usize), ParseError> {
-    if tokens.is_empty() {
-        return Err(ParseError::MissingValue("tcp-flags".to_string()));
-    }
-
-    let mut i = 0;
-    let mut in_bracket = false;
-    let mut flags: u8 = 0;
-
-    // Check for opening bracket
-    if tokens[i] == "[" {
-        in_bracket = true;
-        i += 1;
-    } else if tokens[i].starts_with('[') {
-        in_bracket = true;
-        // Handle "[syn" case
-        let flag_str = tokens[i].trim_start_matches('[').trim_end_matches(']');
-        if !flag_str.is_empty() {
-            flags |= parse_tcp_flag(flag_str)?;
-        }
-        if tokens[i].ends_with(']') {
-            return Ok((
-                vec![BitmaskMatch {
-                    op: BitmaskOp {
-                        end: true,
-                        and: false,
-                        len: 0,
-                        reserved: 0,
-                        not: false,
-                        match_: true,
-                    },
-                    value: flags as u64,
-                }],
-                1,
-            ));
-        }
-        i += 1;
-    }
-
-    // Parse flags until closing bracket
-    while i < tokens.len() {
-        let token = tokens[i];
-        if token == "]" {
-            i += 1; // Consume the closing bracket
-            break;
-        }
-        if token.ends_with(']') {
-            let flag_str = token.trim_end_matches(']');
-            if !flag_str.is_empty() {
-                flags |= parse_tcp_flag(flag_str)?;
-            }
-            i += 1;
-            break;
-        }
-        flags |= parse_tcp_flag(token)?;
-        i += 1;
-    }
-
-    if !in_bracket && i == 0 {
-        // Single flag without brackets
-        flags = parse_tcp_flag(tokens[0])?;
-        i = 1;
-    }
-
-    Ok((
-        vec![BitmaskMatch {
-            op: BitmaskOp {
-                end: true,
-                and: false,
-                len: 0, // 1 byte
-                reserved: 0,
-                not: false,
-                match_: true,
-            },
-            value: flags as u64,
-        }],
-        i,
-    ))
-}
-
-/// Parse a single TCP flag name
-fn parse_tcp_flag(s: &str) -> Result<u8, ParseError> {
-    match s.to_lowercase().as_str() {
-        "fin" => Ok(0x01),
-        "syn" => Ok(0x02),
-        "rst" => Ok(0x04),
-        "psh" => Ok(0x08),
-        "ack" => Ok(0x10),
-        "urg" => Ok(0x20),
-        _ => Err(ParseError::InvalidTcpFlags(s.to_string())),
-    }
-}
-
-/// Parse bracketed fragment type (e.g., "[ is-fragment ]")
-fn parse_bracketed_fragment(tokens: &[&str]) -> Result<(Vec<BitmaskMatch>, usize), ParseError> {
-    if tokens.is_empty() {
-        return Err(ParseError::MissingValue("fragment".to_string()));
-    }
-
-    let mut i = 0;
-    let mut fragment_bits: u8 = 0;
-
-    // Check for opening bracket
-    if tokens[i] == "[" {
-        i += 1;
-    } else if tokens[i].starts_with('[') {
-        let frag_str = tokens[i].trim_start_matches('[').trim_end_matches(']');
-        if !frag_str.is_empty() {
-            fragment_bits |= parse_fragment_type(frag_str)?;
-        }
-        if tokens[i].ends_with(']') {
-            return Ok((
-                vec![BitmaskMatch {
-                    op: BitmaskOp {
-                        end: true,
-                        and: false,
-                        len: 0,
-                        reserved: 0,
-                        not: false,
-                        match_: true,
-                    },
-                    value: fragment_bits as u64,
-                }],
-                1,
-            ));
-        }
-        i += 1;
-    }
-
-    // Parse fragment types until closing bracket
-    while i < tokens.len() {
-        let token = tokens[i];
-        if token == "]" {
-            i += 1; // Consume the closing bracket
-            break;
-        }
-        if token.ends_with(']') {
-            let frag_str = token.trim_end_matches(']');
-            if !frag_str.is_empty() {
-                fragment_bits |= parse_fragment_type(frag_str)?;
-            }
-            i += 1;
-            break;
-        }
-        fragment_bits |= parse_fragment_type(token)?;
-        i += 1;
-    }
-
-    Ok((
-        vec![BitmaskMatch {
-            op: BitmaskOp {
-                end: true,
-                and: false,
-                len: 0,
-                reserved: 0,
-                not: false,
-                match_: true,
-            },
-            value: fragment_bits as u64,
-        }],
-        i,
-    ))
-}
-
-/// Parse fragment type name
-fn parse_fragment_type(s: &str) -> Result<u8, ParseError> {
-    match s.to_lowercase().as_str() {
-        "not-a-fragment" | "dont-fragment" => Ok(0x01),
-        "is-fragment" => Ok(0x02),
-        "first-fragment" => Ok(0x04),
-        "last-fragment" => Ok(0x08),
-        _ => Err(ParseError::InvalidFragment(s.to_string())),
-    }
 }
 
 /// Parse action (e.g., "discard", "rate-limit 1000000", "mark 46")
@@ -635,9 +669,180 @@ fn parse_action(tokens: &[&str]) -> Result<TrafficAction, ParseError> {
     }
 }
 
+/// Join alternatives the way the parser reads them: bare if there is
+/// one, a bracketed list otherwise
+fn write_values(f: &mut fmt::Formatter<'_>, field: &str, values: &[String]) -> fmt::Result {
+    match values {
+        [single] => write!(f, "{} {}", field, single),
+        many => write!(f, "{} [ {} ]", field, many.join(" ")),
+    }
+}
+
+/// Group matches into alternatives: an AND bit continues the current one
+fn alternatives<Op>(
+    matches: &[super::flowspec::Match<Op>],
+    is_and: impl Fn(&Op) -> bool,
+    term: impl Fn(&super::flowspec::Match<Op>) -> String,
+) -> Vec<String> {
+    let mut values: Vec<String> = Vec::new();
+    for m in matches {
+        match values.last_mut() {
+            Some(current) if is_and(&m.op) => {
+                current.push('&');
+                current.push_str(&term(m));
+            }
+            _ => values.push(term(m)),
+        }
+    }
+    values
+}
+
+fn numeric_term(m: &NumericMatch) -> String {
+    let operator = match (m.op.lt, m.op.gt, m.op.eq) {
+        (false, false, false) => return "false".to_string(),
+        (true, true, true) => return "true".to_string(),
+        (false, false, true) => "=",
+        (false, true, false) => ">",
+        (false, true, true) => ">=",
+        (true, false, false) => "<",
+        (true, false, true) => "<=",
+        (true, true, false) => "!=",
+    };
+    format!("{}{}", operator, m.value)
+}
+
+fn bitmask_term(field: &BitmaskField, m: &BitmaskMatch) -> String {
+    if let Some((name, ..)) = field
+        .aliases
+        .iter()
+        .find(|(_, not, match_, bits)| (*not, *match_, *bits) == (m.op.not, m.op.match_, m.value))
+    {
+        return name.to_string();
+    }
+
+    // Name each bit once (the first name listed for it); the rest as hex
+    let mut names: Vec<String> = Vec::new();
+    let mut remaining = m.value;
+    for (name, bits) in field.flags {
+        if remaining & bits == *bits && *bits != 0 {
+            names.push(name.to_string());
+            remaining &= !bits;
+        }
+    }
+    if remaining != 0 || names.is_empty() {
+        names.push(format!("0x{:x}", remaining));
+    }
+
+    format!(
+        "{}{}{}",
+        if m.op.not { "!" } else { "" },
+        if m.op.match_ { "=" } else { "" },
+        names.join("+")
+    )
+}
+
+fn v4_prefix_text(prefix: &Prefix) -> String {
+    let mut octets = [0u8; 4];
+    for (dst, src) in octets.iter_mut().zip(&prefix.prefix) {
+        *dst = *src;
+    }
+    format!("{}/{}", Ipv4Addr::from(octets), prefix.length)
+}
+
+fn v6_prefix_text(prefix: &PrefixV6) -> String {
+    // The pattern holds bits offset..length, left-aligned
+    let mut octets = [0u8; 16];
+    for (dst, src) in octets.iter_mut().zip(&prefix.pattern) {
+        *dst = *src;
+    }
+    let addr = u128::from_be_bytes(octets)
+        .checked_shr(prefix.offset as u32)
+        .unwrap_or(0);
+    match prefix.offset {
+        0 => format!("{}/{}", Ipv6Addr::from(addr), prefix.length),
+        offset => format!("{}/{}/{}", Ipv6Addr::from(addr), prefix.length, offset),
+    }
+}
+
+/// Prints the rule in the command syntax, so it can be read back
+impl fmt::Display for FlowSpecNlri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let numeric = |m: &[NumericMatch]| alternatives(m, |op| op.and, numeric_term);
+        let bitmask = |field: &'static BitmaskField, m: &[BitmaskMatch]| {
+            alternatives(m, |op| op.and, |m| bitmask_term(field, m))
+        };
+        let protocol = match self.afi {
+            Afi::Ipv4 => "protocol",
+            Afi::Ipv6 => "next-header",
+        };
+
+        for (i, component) in self.components.iter().enumerate() {
+            if i > 0 {
+                write!(f, " ")?;
+            }
+            match component {
+                Component::DestinationPrefix(p) => write!(f, "destination {}", v4_prefix_text(p))?,
+                Component::SourcePrefix(p) => write!(f, "source {}", v4_prefix_text(p))?,
+                Component::DestinationPrefixV6(p) => {
+                    write!(f, "destination {}", v6_prefix_text(p))?
+                }
+                Component::SourcePrefixV6(p) => write!(f, "source {}", v6_prefix_text(p))?,
+                Component::IpProtocol(m) => write_values(f, protocol, &numeric(m))?,
+                Component::Port(m) => write_values(f, "port", &numeric(m))?,
+                Component::DestinationPort(m) => {
+                    write_values(f, "destination-port", &numeric(m))?
+                }
+                Component::SourcePort(m) => write_values(f, "source-port", &numeric(m))?,
+                Component::IcmpType(m) => write_values(f, "icmp-type", &numeric(m))?,
+                Component::IcmpCode(m) => write_values(f, "icmp-code", &numeric(m))?,
+                Component::TcpFlags(m) => write_values(f, "tcp-flags", &bitmask(&TCP_FLAGS, m))?,
+                Component::PacketLength(m) => write_values(f, "packet-length", &numeric(m))?,
+                Component::Dscp(m) => write_values(f, "dscp", &numeric(m))?,
+                Component::Fragment(m) => write_values(f, "fragment", &bitmask(&FRAGMENT, m))?,
+                Component::FlowLabel(m) => write_values(f, "flow-label", &numeric(m))?,
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn nlri(text: &str) -> FlowSpecNlri {
+        parse_command(&format!("announce flowspec {} then discard", text))
+            .unwrap_or_else(|e| panic!("{}: {}", text, e))
+            .flowspec
+    }
+
+    fn error(text: &str) -> ParseError {
+        parse_command(&format!("announce flowspec {} then discard", text)).unwrap_err()
+    }
+
+    /// (lt, gt, eq, and, value) of each numeric match
+    fn numeric(component: &Component) -> Vec<(bool, bool, bool, bool, u64)> {
+        use Component::*;
+        match component {
+            IpProtocol(m) | Port(m) | DestinationPort(m) | SourcePort(m) | IcmpType(m)
+            | IcmpCode(m) | PacketLength(m) | Dscp(m) | FlowLabel(m) => m
+                .iter()
+                .map(|m| (m.op.lt, m.op.gt, m.op.eq, m.op.and, m.value))
+                .collect(),
+            other => panic!("not numeric: {:?}", other),
+        }
+    }
+
+    /// (not, match, and, value) of each bitmask match
+    fn bitmask(component: &Component) -> Vec<(bool, bool, bool, u64)> {
+        match component {
+            Component::TcpFlags(m) | Component::Fragment(m) => m
+                .iter()
+                .map(|m| (m.op.not, m.op.match_, m.op.and, m.value))
+                .collect(),
+            other => panic!("not a bitmask: {:?}", other),
+        }
+    }
 
     #[test]
     fn test_parse_announce_discard() {
@@ -645,134 +850,196 @@ mod tests {
             parse_command("announce flowspec source 10.0.0.0/24 destination-port =80 then discard")
                 .unwrap();
         assert_eq!(cmd.operation, Operation::Announce);
-        assert_eq!(cmd.flowspec.components.len(), 2);
-
-        // Check source prefix
-        if let Component::SourcePrefix(prefix) = &cmd.flowspec.components[0] {
-            assert_eq!(prefix.length, 24);
-        } else {
-            panic!("expected SourcePrefix");
-        }
-
-        // Check destination port
-        if let Component::DestinationPort(matches) = &cmd.flowspec.components[1] {
-            assert_eq!(matches[0].value, 80);
-            assert!(matches[0].op.eq);
-        } else {
-            panic!("expected DestinationPort");
-        }
-
-        // Check action
-        if let Some(TrafficAction::RateBytes { rate, .. }) = cmd.action {
-            assert_eq!(rate, 0.0);
-        } else {
-            panic!("expected RateBytes (discard)");
-        }
+        assert_eq!(cmd.flowspec.afi, Afi::Ipv4);
+        assert_eq!(
+            cmd.flowspec.components[0],
+            Component::SourcePrefix(Prefix {
+                length: 24,
+                prefix: vec![10, 0, 0]
+            })
+        );
+        assert_eq!(
+            numeric(&cmd.flowspec.components[1]),
+            [(false, false, true, false, 80)]
+        );
+        assert!(matches!(
+            cmd.action,
+            Some(TrafficAction::RateBytes { rate, .. }) if rate == 0.0
+        ));
     }
 
     #[test]
     fn test_parse_withdraw() {
-        let cmd =
-            parse_command("withdraw flowspec source 192.168.1.0/24 protocol =tcp").unwrap();
+        let cmd = parse_command("withdraw flowspec source 192.168.1.0/24 protocol =tcp").unwrap();
         assert_eq!(cmd.operation, Operation::Withdraw);
         assert_eq!(cmd.flowspec.components.len(), 2);
         assert!(cmd.action.is_none());
     }
 
     #[test]
-    fn test_parse_rate_limit() {
-        let cmd =
-            parse_command("announce flowspec destination-port =443 then rate-limit 1000000")
-                .unwrap();
-
-        if let Some(TrafficAction::RateBytes { rate, .. }) = cmd.action {
-            assert_eq!(rate, 1000000.0);
-        } else {
-            panic!("expected RateBytes");
-        }
+    fn test_components_are_put_in_wire_order() {
+        let n = nlri("destination-port =80 protocol =tcp destination 10.0.0.0/8");
+        let types: Vec<u8> = n.components.iter().map(Component::type_code).collect();
+        assert_eq!(types, [1, 3, 5]);
     }
 
     #[test]
-    fn test_parse_tcp_flags() {
-        let cmd =
-            parse_command("announce flowspec tcp-flags [ syn ack ] then discard").unwrap();
-
-        if let Component::TcpFlags(matches) = &cmd.flowspec.components[0] {
-            // syn=0x02, ack=0x10 -> 0x12
-            assert_eq!(matches[0].value, 0x12);
-        } else {
-            panic!("expected TcpFlags");
-        }
+    fn test_numeric_operators() {
+        let ops = |text: &str| numeric(&nlri(text).components[0]);
+        assert_eq!(ops("packet-length >1500"), [(false, true, false, false, 1500)]);
+        assert_eq!(ops("packet-length >=1500"), [(false, true, true, false, 1500)]);
+        assert_eq!(ops("packet-length <64"), [(true, false, false, false, 64)]);
+        assert_eq!(ops("packet-length <=64"), [(true, false, true, false, 64)]);
+        assert_eq!(ops("protocol !=tcp"), [(true, true, false, false, 6)]);
+        assert_eq!(ops("protocol udp"), [(false, false, true, false, 17)]);
+        assert_eq!(ops("protocol =47"), [(false, false, true, false, 47)]);
     }
 
     #[test]
-    fn test_parse_packet_length() {
-        let cmd =
-            parse_command("announce flowspec packet-length >1500 then discard").unwrap();
-
-        if let Component::PacketLength(matches) = &cmd.flowspec.components[0] {
-            assert_eq!(matches[0].value, 1500);
-            assert!(matches[0].op.gt);
-            assert!(!matches[0].op.eq);
-        } else {
-            panic!("expected PacketLength");
-        }
+    fn test_numeric_range_and_list() {
+        // AND makes a range
+        assert_eq!(
+            numeric(&nlri("destination-port >=1024&<=2000").components[0]),
+            [(false, true, true, false, 1024), (true, false, true, true, 2000)]
+        );
+        // A list is OR; a range inside it keeps its AND
+        assert_eq!(
+            numeric(&nlri("destination-port [ =80 >=8000&<=8080 =443 ]").components[0]),
+            [
+                (false, false, true, false, 80),
+                (false, true, true, false, 8000),
+                (true, false, true, true, 8080),
+                (false, false, true, false, 443),
+            ]
+        );
+        // Brackets need no spaces, and repeating the field adds alternatives
+        assert_eq!(
+            nlri("destination-port [=80 =443]"),
+            nlri("destination-port =80 destination-port =443")
+        );
     }
 
     #[test]
-    fn test_parse_mark() {
-        let cmd = parse_command("announce flowspec source 10.0.0.0/8 then mark 46").unwrap();
-
-        if let Some(TrafficAction::TrafficMarking { dscp, .. }) = cmd.action {
-            assert_eq!(dscp, 46);
-        } else {
-            panic!("expected TrafficMarking");
-        }
+    fn test_end_bit_only_on_last_match() {
+        let n = nlri("destination-port [ =80 =443 ]");
+        let Component::DestinationPort(m) = &n.components[0] else {
+            panic!()
+        };
+        assert_eq!((m[0].op.end, m[1].op.end), (false, true));
     }
 
     #[test]
-    fn test_parse_fragment() {
-        let cmd =
-            parse_command("announce flowspec fragment [ is-fragment ] then discard").unwrap();
-
-        if let Component::Fragment(matches) = &cmd.flowspec.components[0] {
-            assert_eq!(matches[0].value, 0x02); // is-fragment
-        } else {
-            panic!("expected Fragment");
-        }
+    fn test_value_widths() {
+        let width = |text: &str| match &nlri(text).components[0] {
+            Component::DestinationPort(m) | Component::FlowLabel(m) => m[0].op.len,
+            other => panic!("{:?}", other),
+        };
+        assert_eq!(width("destination-port =80"), 0);
+        assert_eq!(width("destination-port =8080"), 1);
+        // Flow label is always 4 octets
+        assert_eq!(width("flow-label =5"), 2);
     }
 
     #[test]
-    fn test_parse_multiple_ports() {
-        let cmd = parse_command(
-            "announce flowspec destination-port >=1024 destination-port <=65535 then accept",
-        )
-        .unwrap();
-
-        if let Component::DestinationPort(matches) = &cmd.flowspec.components[0] {
-            assert_eq!(matches.len(), 2);
-            assert_eq!(matches[0].value, 1024);
-            assert!(matches[0].op.gt);
-            assert!(matches[0].op.eq);
-            assert_eq!(matches[1].value, 65535);
-            assert!(matches[1].op.lt);
-            assert!(matches[1].op.eq);
-        } else {
-            panic!("expected DestinationPort");
-        }
+    fn test_numeric_range_checks() {
+        assert!(matches!(error("destination-port =70000"), ParseError::OutOfRange(_)));
+        assert!(matches!(error("protocol =256"), ParseError::OutOfRange(_)));
+        assert!(matches!(error("dscp =64"), ParseError::OutOfRange(_)));
+        assert!(matches!(error("flow-label =1048576"), ParseError::OutOfRange(_)));
+        assert!(matches!(error("destination-port =http"), ParseError::InvalidNumber(_)));
+        assert!(matches!(error("protocol =nosuch"), ParseError::InvalidProtocol(_)));
     }
 
     #[test]
-    fn test_parse_redirect() {
-        let cmd =
-            parse_command("announce flowspec source 10.0.0.0/24 then redirect 65001:100").unwrap();
+    fn test_tcp_flags() {
+        let flags = |text: &str| bitmask(&nlri(text).components[0]);
+        // Plain: set; `=`: all set; `!`: none set
+        assert_eq!(flags("tcp-flags syn"), [(false, false, false, 0x02)]);
+        assert_eq!(flags("tcp-flags =syn+ack"), [(false, true, false, 0x12)]);
+        assert_eq!(flags("tcp-flags !rst"), [(true, false, false, 0x04)]);
+        // SYN set AND ACK clear
+        assert_eq!(
+            flags("tcp-flags =syn&!ack"),
+            [(false, true, false, 0x02), (true, false, true, 0x10)]
+        );
+        // A list is OR
+        assert_eq!(
+            flags("tcp-flags [ syn rst ]"),
+            [(false, false, false, 0x02), (false, false, false, 0x04)]
+        );
+        assert!(matches!(error("tcp-flags bogus"), ParseError::InvalidTcpFlags(_)));
+    }
 
-        if let Some(TrafficAction::RedirectAs2 { as_number, value }) = cmd.action {
-            assert_eq!(as_number, 65001);
-            assert_eq!(value, 100);
-        } else {
-            panic!("expected RedirectAs2");
-        }
+    #[test]
+    fn test_unbracketed_value_does_not_swallow_the_rest() {
+        // Used to fail with "invalid tcp flags: then"
+        let cmd = parse_command("announce flowspec tcp-flags syn then discard").unwrap();
+        assert_eq!(bitmask(&cmd.flowspec.components[0]), [(false, false, false, 0x02)]);
+        assert!(cmd.action.is_some());
+
+        let n = nlri("tcp-flags syn destination-port =80");
+        assert_eq!(n.components.len(), 2);
+    }
+
+    #[test]
+    fn test_fragment() {
+        let frag = |text: &str| bitmask(&nlri(text).components[0]);
+        assert_eq!(frag("fragment is-fragment"), [(false, false, false, 0x02)]);
+        assert_eq!(frag("fragment dont-fragment"), [(false, false, false, 0x01)]);
+        assert_eq!(
+            frag("fragment [ first-fragment last-fragment ]"),
+            [(false, false, false, 0x04), (false, false, false, 0x08)]
+        );
+        // Unfragmented: none of is-fragment, first-fragment, last-fragment
+        assert_eq!(frag("fragment not-a-fragment"), [(true, false, false, 0x0E)]);
+        assert!(matches!(error("fragment bogus"), ParseError::InvalidFragment(_)));
+    }
+
+    #[test]
+    fn test_missing_values() {
+        assert_eq!(error("destination-port"), ParseError::MissingValue("destination-port".into()));
+        assert_eq!(error("destination-port [ ]"), ParseError::MissingValue("destination-port".into()));
+        assert!(matches!(error("destination-port [ =80"), ParseError::MissingValue(_)));
+        assert!(matches!(error("source"), ParseError::MissingValue(_)));
+        assert!(matches!(
+            parse_command("announce flowspec destination-port =80 then"),
+            Err(ParseError::MissingValue(_))
+        ));
+    }
+
+    #[test]
+    fn test_rule_must_match_something() {
+        assert_eq!(
+            parse_command("announce flowspec then discard").unwrap_err(),
+            ParseError::NoComponents
+        );
+        // Matching everything has to be asked for
+        assert!(parse_command("announce flowspec destination 0.0.0.0/0 then discard").is_ok());
+    }
+
+    #[test]
+    fn test_duplicate_prefix_is_rejected() {
+        assert!(matches!(
+            error("source 10.0.0.0/8 source 11.0.0.0/8"),
+            ParseError::DuplicateField(_)
+        ));
+    }
+
+    #[test]
+    fn test_actions() {
+        let action = |text: &str| {
+            parse_command(&format!("announce flowspec protocol =tcp then {}", text))
+                .unwrap()
+                .action
+                .unwrap()
+        };
+        assert!(matches!(action("rate-limit 1000000"), TrafficAction::RateBytes { rate, .. } if rate == 1000000.0));
+        assert!(matches!(action("mark 46"), TrafficAction::TrafficMarking { dscp: 46, .. }));
+        assert!(matches!(action("accept"), TrafficAction::Action { terminal: true, .. }));
+        assert!(matches!(
+            action("redirect 65001:100"),
+            TrafficAction::RedirectAs2 { as_number: 65001, value: 100 }
+        ));
     }
 
     #[test]
@@ -786,27 +1053,123 @@ mod tests {
     fn test_invalid_command() {
         assert!(parse_command("invalid flowspec source 10.0.0.0/24").is_err());
         assert!(parse_command("announce notflowspec source 10.0.0.0/24").is_err());
+        assert!(matches!(error("colour =red"), ParseError::UnknownField(_)));
+    }
+
+    #[test]
+    fn test_invalid_prefix_length() {
+        assert!(parse_command("announce flowspec destination 10.0.0.0/33 then discard").is_err());
+        assert!(parse_command("announce flowspec destination 10.0.0.0/32 then discard").is_ok());
+    }
+
+    #[test]
+    fn test_parse_ipv6() {
+        let cmd = parse_command(
+            "announce flowspec destination 2001:db8::/32 next-header =icmpv6 flow-label =5 then discard",
+        )
+        .unwrap();
+        assert_eq!(cmd.flowspec.afi, Afi::Ipv6);
+        assert_eq!(
+            cmd.flowspec.components[0],
+            Component::DestinationPrefixV6(PrefixV6 {
+                length: 32,
+                offset: 0,
+                pattern: vec![0x20, 0x01, 0x0d, 0xb8],
+            })
+        );
+
+        // Host bits beyond the prefix are cleared
+        let p = parse_prefix_v6("2001:db8:ffff::/33").unwrap();
+        assert_eq!(p.pattern, vec![0x20, 0x01, 0x0d, 0xb8, 0x80]);
+
+        // Offset form: bits 64..104 of the address
+        let p = parse_prefix_v6("::1234:5678:9a00:0/104/64").unwrap();
+        assert_eq!((p.length, p.offset), (104, 64));
+        assert_eq!(p.pattern, vec![0x12, 0x34, 0x56, 0x78, 0x9a]);
+
+        assert!(parse_prefix_v6("2001:db8::/129").is_err());
+        assert!(parse_prefix_v6("2001:db8::/32/40").is_err());
+        assert!(parse_prefix_v6("2001:db8::/32/32").is_err());
+        assert!(parse_prefix_v6("::/0").is_ok());
+        assert!(parse_command(
+            "announce flowspec source 10.0.0.0/8 destination 2001:db8::/32 then discard"
+        )
+        .is_err());
+        // No prefix: IPv4
+        assert_eq!(nlri("destination-port =80").afi, Afi::Ipv4);
     }
 
     #[test]
     fn test_parse_shutdown() {
-        let cmd = parse_pipe_command("shutdown").unwrap();
-        assert!(matches!(cmd, PipeCommand::Shutdown));
-
-        let cmd = parse_pipe_command("stop").unwrap();
-        assert!(matches!(cmd, PipeCommand::Shutdown));
-
-        let cmd = parse_pipe_command("SHUTDOWN").unwrap();
-        assert!(matches!(cmd, PipeCommand::Shutdown));
+        for line in ["shutdown", "stop", "SHUTDOWN"] {
+            assert!(matches!(parse_pipe_command(line).unwrap(), PipeCommand::Shutdown));
+        }
+        assert!(matches!(parse_pipe_command("refresh").unwrap(), PipeCommand::Refresh));
+        assert!(matches!(
+            parse_pipe_command("announce flowspec destination-port =80 then discard").unwrap(),
+            PipeCommand::FlowSpec(cmd) if cmd.operation == Operation::Announce
+        ));
     }
 
     #[test]
-    fn test_parse_pipe_flowspec() {
-        let cmd = parse_pipe_command("announce flowspec destination-port =80 then discard").unwrap();
-        assert!(matches!(cmd, PipeCommand::FlowSpec(_)));
+    fn test_display_is_the_command_syntax() {
+        assert_eq!(
+            nlri("destination-port [=80 >=8000&<=8080] protocol !=tcp source 10.1.2.0/24")
+                .to_string(),
+            "source 10.1.2.0/24 protocol !=6 destination-port [ =80 >=8000&<=8080 ]"
+        );
+        assert_eq!(
+            nlri("tcp-flags [ =syn&!ack rst ] fragment not-a-fragment").to_string(),
+            "tcp-flags [ =syn&!ack rst ] fragment not-a-fragment"
+        );
+        assert_eq!(
+            nlri("source ::1234:5678:9a00:0/104/64 next-header =58 flow-label >100").to_string(),
+            "source ::1234:5678:9a00:0/104/64 next-header =58 flow-label >100"
+        );
+    }
 
-        if let PipeCommand::FlowSpec(fs_cmd) = cmd {
-            assert_eq!(fs_cmd.operation, Operation::Announce);
+    #[test]
+    fn test_display_round_trips() {
+        for text in [
+            "destination 192.168.1.0/24",
+            "destination 0.0.0.0/0",
+            "source 10.0.0.1/32 destination 10.0.0.0/8 protocol [ =6 =17 ] port =53",
+            "destination-port >=1024&<=65535 source-port !=22",
+            "icmp-type =8 icmp-code =0",
+            "packet-length [ <64 >1500 ] dscp =46",
+            "tcp-flags =syn+ack",
+            "tcp-flags [ syn !=fin+rst ]",
+            "fragment [ dont-fragment is-fragment&!last-fragment ]",
+            "destination 2001:db8::/32 next-header !=58",
+            "source 2001:db8::1/128 flow-label [ =0 >=1000&<=2000 ]",
+            "protocol true",
+            "protocol false",
+        ] {
+            let parsed = nlri(text);
+            let printed = parsed.to_string();
+            assert_eq!(nlri(&printed), parsed, "{} -> {}", text, printed);
         }
+    }
+
+    #[test]
+    fn test_display_of_unnamed_bits() {
+        use crate::bgp::flowspec::BitmaskOp;
+        // A 2-octet TCP flags value with a bit that has no name
+        let n = FlowSpecNlri {
+            afi: Afi::Ipv4,
+            components: vec![Component::TcpFlags(vec![BitmaskMatch {
+                op: BitmaskOp {
+                    end: true,
+                    and: false,
+                    len: 1,
+                    reserved: 0,
+                    not: false,
+                    match_: true,
+                },
+                value: 0x102,
+            }])],
+        };
+        assert_eq!(n.to_string(), "tcp-flags =syn+0x100");
+        assert_eq!(nlri(&n.to_string()), n);
     }
 }

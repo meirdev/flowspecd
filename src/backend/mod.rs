@@ -1,111 +1,51 @@
 pub mod nftables;
+pub mod xdp;
 
-use crate::bgp::flowspec::{BitmaskMatch, Component, FlowSpecNlri, NumericMatch};
+use crate::rule::Rule;
 
-/// Action to take on matched traffic
-#[derive(Debug, Clone, PartialEq)]
-pub enum Action {
-    Drop,
-    Accept,
-    RateLimit { bytes_per_sec: f32 },
-    Mark { dscp: u8 },
+/// Error from a backend; each has its own error type behind this
+pub type BackendError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Packet and byte counts of one rule since it was installed
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RuleStats {
+    /// Rule id (`fs_<16 hex>`)
+    pub rule: String,
+    /// Everything the rule matched, including what it then dropped
+    pub matched_packets: u64,
+    pub matched_bytes: u64,
+    pub dropped_packets: u64,
+    pub dropped_bytes: u64,
 }
 
-/// A compiled FlowSpec rule ready for a backend
-#[derive(Debug, Clone)]
-pub struct Rule {
-    pub components: Vec<Component>,
-    pub action: Action,
-}
+/// Reads the current per-rule counters. Handed to the metrics server, which
+/// calls it from its own thread on every scrape.
+pub type StatsSource = Box<dyn Fn() -> Vec<RuleStats> + Send>;
 
-impl Rule {
-    pub fn new(nlri: &FlowSpecNlri, action: Action) -> Self {
-        Self {
-            components: nlri.components.clone(),
-            action,
-        }
-    }
-}
-
-/// Backend trait for firewall implementations
+/// A packet filter that enforces FlowSpec rules.
+///
+/// The daemon owns the desired state (the rule table) and hands the backend
+/// the complete ruleset every time it changes; the backend's job is to make
+/// the data plane match it. There is no incremental add/remove, so a backend
+/// cannot drift from the rule table.
 pub trait Backend {
-    type Error: std::error::Error;
+    /// Check that this backend can enforce `rule` exactly, without
+    /// installing anything. Rules that fail are kept out of the ruleset, so
+    /// one inexpressible rule cannot block a commit.
+    fn check(&self, rule: &Rule) -> Result<(), BackendError>;
 
-    /// Apply a FlowSpec rule
-    fn apply(&mut self, rule: &Rule) -> Result<(), Self::Error>;
+    /// Replace everything installed with `rules`, atomically: packets see
+    /// either the old ruleset or the new one, never a mix.
+    ///
+    /// `rules` is in evaluation order and the first matching rule decides.
+    /// An empty slice removes all filtering.
+    fn commit(&mut self, rules: &[Rule]) -> Result<(), BackendError>;
 
-    /// Remove a FlowSpec rule
-    fn remove(&mut self, rule: &Rule) -> Result<(), Self::Error>;
-
-    /// Clear all FlowSpec rules
-    #[allow(dead_code)]
-    fn clear(&mut self) -> Result<(), Self::Error>;
-}
-
-/// Helper to format a numeric match as a comparison expression
-pub fn numeric_match_to_string(matches: &[NumericMatch]) -> String {
-    let mut parts = Vec::new();
-
-    for m in matches {
-        let val = m.value;
-        let expr = if m.op.eq && !m.op.lt && !m.op.gt {
-            format!("{}", val)
-        } else if m.op.lt && m.op.eq {
-            format!("<= {}", val)
-        } else if m.op.gt && m.op.eq {
-            format!(">= {}", val)
-        } else if m.op.lt {
-            format!("< {}", val)
-        } else if m.op.gt {
-            format!("> {}", val)
-        } else if !m.op.lt && !m.op.gt && !m.op.eq {
-            // false (no match) - shouldn't happen in practice
-            format!("!= {}", val)
-        } else {
-            format!("{}", val)
-        };
-
-        parts.push(expr);
+    /// Most rules a commit can hold, if the backend has a fixed capacity
+    fn max_rules(&self) -> Option<usize> {
+        None
     }
 
-    parts.join(", ")
-}
-
-/// Helper to format TCP flags from bitmask matches
-pub fn tcp_flags_to_string(matches: &[BitmaskMatch]) -> String {
-    let mut parts = Vec::new();
-
-    for m in matches {
-        let flags = m.value as u16;
-        let mut flag_names = Vec::new();
-
-        if flags & 0x01 != 0 {
-            flag_names.push("fin");
-        }
-        if flags & 0x02 != 0 {
-            flag_names.push("syn");
-        }
-        if flags & 0x04 != 0 {
-            flag_names.push("rst");
-        }
-        if flags & 0x08 != 0 {
-            flag_names.push("psh");
-        }
-        if flags & 0x10 != 0 {
-            flag_names.push("ack");
-        }
-        if flags & 0x20 != 0 {
-            flag_names.push("urg");
-        }
-
-        let expr = if m.op.not {
-            format!("!{}", flag_names.join(","))
-        } else {
-            flag_names.join(",")
-        };
-
-        parts.push(expr);
-    }
-
-    parts.join(" ")
+    /// A reader for the per-rule counters
+    fn stats_source(&self) -> StatsSource;
 }

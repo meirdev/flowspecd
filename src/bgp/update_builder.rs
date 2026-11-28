@@ -6,9 +6,9 @@
 use deku::DekuContainerWrite;
 
 use super::flowspec::{
-    BitmaskMatch, Component, ComponentType, FlowSpecNlri, NumericMatch, TrafficAction,
+    BitmaskMatch, Component, ComponentType, FlowSpecNlri, NumericMatch, PrefixV6, TrafficAction,
 };
-use super::Prefix;
+use super::{Afi, Prefix, AS_TRANS};
 
 /// Path attribute type codes
 const ATTR_ORIGIN: u8 = 1;
@@ -17,20 +17,58 @@ const ATTR_LOCAL_PREF: u8 = 5;
 const ATTR_MP_REACH_NLRI: u8 = 14;
 const ATTR_MP_UNREACH_NLRI: u8 = 15;
 const ATTR_EXTENDED_COMMUNITIES: u8 = 16;
+const ATTR_AS4_PATH: u8 = 17;
 
-/// AFI/SAFI for IPv4 FlowSpec
-const AFI_IPV4: u16 = 1;
+/// AS_PATH segment type: ordered list of AS numbers
+const AS_SEQUENCE: u8 = 2;
+
+/// SAFI for FlowSpec
 const SAFI_FLOWSPEC: u8 = 133;
+
+/// AFI of the NLRIs carried in one MP attribute (they must all share it)
+fn afi_of(nlris: &[&FlowSpecNlri]) -> u16 {
+    let afi = nlris.first().map(|n| n.afi).unwrap_or(Afi::Ipv4);
+    debug_assert!(nlris.iter().all(|n| n.afi == afi));
+    afi as u16
+}
+
+/// Properties of the session that decide how routes we originate are
+/// described in their path attributes
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathContext {
+    pub local_as: u32,
+    /// The peer is in another AS
+    pub ebgp: bool,
+    /// The peer understands 4-octet AS numbers in AS_PATH (RFC 6793)
+    pub peer_four_octet_as: bool,
+}
+
+impl Default for PathContext {
+    /// An iBGP session between 4-octet capable speakers
+    fn default() -> Self {
+        Self {
+            local_as: 65001,
+            ebgp: false,
+            peer_four_octet_as: true,
+        }
+    }
+}
 
 /// UPDATE message builder
 pub struct UpdateBuilder {
+    context: PathContext,
     announces: Vec<(FlowSpecNlri, TrafficAction)>,
     withdraws: Vec<FlowSpecNlri>,
 }
 
 impl UpdateBuilder {
     pub fn new() -> Self {
+        Self::with_context(PathContext::default())
+    }
+
+    pub fn with_context(context: PathContext) -> Self {
         Self {
+            context,
             announces: Vec::new(),
             withdraws: Vec::new(),
         }
@@ -56,11 +94,15 @@ impl UpdateBuilder {
         // Build path attributes
         let mut path_attrs = Vec::new();
 
-        // For announcements, we need: ORIGIN, AS_PATH, LOCAL_PREF, MP_REACH_NLRI, EXTENDED_COMMUNITIES
+        // For announcements, we need: ORIGIN, AS_PATH, LOCAL_PREF (iBGP only),
+        // MP_REACH_NLRI, EXTENDED_COMMUNITIES
         if !self.announces.is_empty() {
             path_attrs.extend(build_origin_attr());
-            path_attrs.extend(build_as_path_attr());
-            path_attrs.extend(build_local_pref_attr());
+            path_attrs.extend(build_as_path_attrs(&self.context));
+            if !self.context.ebgp {
+                // LOCAL_PREF must not be sent to an external peer
+                path_attrs.extend(build_local_pref_attr());
+            }
 
             let nlris: Vec<&FlowSpecNlri> = self.announces.iter().map(|(n, _)| n).collect();
             path_attrs.extend(build_mp_reach_nlri(&nlris));
@@ -93,6 +135,18 @@ impl Default for UpdateBuilder {
     }
 }
 
+/// Body of the End-of-RIB marker for a FlowSpec family: an UPDATE holding
+/// only an MP_UNREACH_NLRI with no withdrawn routes (RFC 4724 Section 2)
+pub fn end_of_rib(afi: Afi) -> Vec<u8> {
+    let [afi_hi, afi_lo] = (afi as u16).to_be_bytes();
+    vec![
+        0x00, 0x00, // no withdrawn routes
+        0x00, 0x06, // path attribute length
+        0x80, ATTR_MP_UNREACH_NLRI, 0x03, // optional, three octets
+        afi_hi, afi_lo, SAFI_FLOWSPEC,
+    ]
+}
+
 /// Build ORIGIN attribute (IGP = 0)
 fn build_origin_attr() -> Vec<u8> {
     vec![
@@ -103,13 +157,42 @@ fn build_origin_attr() -> Vec<u8> {
     ]
 }
 
-/// Build AS_PATH attribute (empty)
-fn build_as_path_attr() -> Vec<u8> {
-    vec![
-        0x40,         // Flags: Transitive, Well-known
-        ATTR_AS_PATH,
-        0x00,         // Length: 0 bytes (empty AS_PATH)
-    ]
+/// Build AS_PATH (and AS4_PATH when needed) for a route we originate.
+///
+/// To an internal peer the path is empty. To an external peer it holds our
+/// own AS (RFC 4271 Section 5.1.2). A peer without 4-octet AS support gets
+/// 2-octet AS numbers, with AS_TRANS standing in for a large one and the
+/// real path in AS4_PATH (RFC 6793 Section 4.2.2).
+fn build_as_path_attrs(context: &PathContext) -> Vec<u8> {
+    if !context.ebgp {
+        return vec![
+            0x40, // Flags: Transitive, Well-known
+            ATTR_AS_PATH,
+            0x00, // Length: 0 bytes (empty AS_PATH)
+        ];
+    }
+
+    let segment_header = [AS_SEQUENCE, 1]; // one AS number follows
+    let four_octet = context.local_as.to_be_bytes();
+
+    if context.peer_four_octet_as {
+        let mut attr = vec![0x40, ATTR_AS_PATH, 6];
+        attr.extend_from_slice(&segment_header);
+        attr.extend_from_slice(&four_octet);
+        return attr;
+    }
+
+    let two_octet = u16::try_from(context.local_as).unwrap_or(AS_TRANS);
+    let mut attrs = vec![0x40, ATTR_AS_PATH, 4];
+    attrs.extend_from_slice(&segment_header);
+    attrs.extend_from_slice(&two_octet.to_be_bytes());
+    if two_octet == AS_TRANS {
+        // Optional transitive
+        attrs.extend_from_slice(&[0xC0, ATTR_AS4_PATH, 6]);
+        attrs.extend_from_slice(&segment_header);
+        attrs.extend_from_slice(&four_octet);
+    }
+    attrs
 }
 
 /// Build LOCAL_PREF attribute (default 100)
@@ -126,8 +209,8 @@ fn build_local_pref_attr() -> Vec<u8> {
 fn build_mp_reach_nlri(nlris: &[&FlowSpecNlri]) -> Vec<u8> {
     let mut value = Vec::new();
 
-    // AFI (2 bytes): IPv4 = 1
-    value.extend_from_slice(&AFI_IPV4.to_be_bytes());
+    // AFI (2 bytes)
+    value.extend_from_slice(&afi_of(nlris).to_be_bytes());
 
     // SAFI (1 byte): FlowSpec = 133
     value.push(SAFI_FLOWSPEC);
@@ -166,8 +249,8 @@ fn build_mp_reach_nlri(nlris: &[&FlowSpecNlri]) -> Vec<u8> {
 fn build_mp_unreach_nlri(nlris: &[&FlowSpecNlri]) -> Vec<u8> {
     let mut value = Vec::new();
 
-    // AFI (2 bytes): IPv4 = 1
-    value.extend_from_slice(&AFI_IPV4.to_be_bytes());
+    // AFI (2 bytes)
+    value.extend_from_slice(&afi_of(nlris).to_be_bytes());
 
     // SAFI (1 byte): FlowSpec = 133
     value.push(SAFI_FLOWSPEC);
@@ -226,31 +309,13 @@ fn build_extended_communities(actions: &[&TrafficAction]) -> Vec<u8> {
     attr
 }
 
-/// Get the component type number for sorting
-fn component_type_number(component: &Component) -> u8 {
-    match component {
-        Component::DestinationPrefix(_) => 1,
-        Component::SourcePrefix(_) => 2,
-        Component::IpProtocol(_) => 3,
-        Component::Port(_) => 4,
-        Component::DestinationPort(_) => 5,
-        Component::SourcePort(_) => 6,
-        Component::IcmpType(_) => 7,
-        Component::IcmpCode(_) => 8,
-        Component::TcpFlags(_) => 9,
-        Component::PacketLength(_) => 10,
-        Component::Dscp(_) => 11,
-        Component::Fragment(_) => 12,
-    }
-}
-
 /// Encode a FlowSpec NLRI to bytes (length + components)
-fn encode_flowspec_nlri(nlri: &FlowSpecNlri) -> Vec<u8> {
+pub fn encode_flowspec_nlri(nlri: &FlowSpecNlri) -> Vec<u8> {
     let mut components_bytes = Vec::new();
 
     // Sort components by type number (RFC 5575 requirement)
     let mut sorted_components: Vec<&Component> = nlri.components.iter().collect();
-    sorted_components.sort_by_key(|c| component_type_number(c));
+    sorted_components.sort_by_key(|c| c.type_code());
 
     for component in sorted_components {
         components_bytes.extend(encode_component(component));
@@ -273,10 +338,12 @@ fn encode_flowspec_nlri(nlri: &FlowSpecNlri) -> Vec<u8> {
 }
 
 /// Encode a single FlowSpec component
-fn encode_component(component: &Component) -> Vec<u8> {
+pub fn encode_component(component: &Component) -> Vec<u8> {
     match component {
         Component::DestinationPrefix(prefix) => encode_prefix_component(ComponentType::DestinationPrefix, prefix),
         Component::SourcePrefix(prefix) => encode_prefix_component(ComponentType::SourcePrefix, prefix),
+        Component::DestinationPrefixV6(prefix) => encode_prefix_v6_component(ComponentType::DestinationPrefix, prefix),
+        Component::SourcePrefixV6(prefix) => encode_prefix_v6_component(ComponentType::SourcePrefix, prefix),
         Component::IpProtocol(matches) => encode_numeric_component(ComponentType::IpProtocol, matches),
         Component::Port(matches) => encode_numeric_component(ComponentType::Port, matches),
         Component::DestinationPort(matches) => encode_numeric_component(ComponentType::DestinationPort, matches),
@@ -287,6 +354,7 @@ fn encode_component(component: &Component) -> Vec<u8> {
         Component::PacketLength(matches) => encode_numeric_component(ComponentType::PacketLength, matches),
         Component::Dscp(matches) => encode_numeric_component(ComponentType::Dscp, matches),
         Component::Fragment(matches) => encode_bitmask_component(ComponentType::Fragment, matches),
+        Component::FlowLabel(matches) => encode_numeric_component(ComponentType::FlowLabel, matches),
     }
 }
 
@@ -295,6 +363,13 @@ fn encode_prefix_component(ctype: ComponentType, prefix: &Prefix) -> Vec<u8> {
     let mut bytes = vec![ctype as u8];
     bytes.push(prefix.length);
     bytes.extend(&prefix.prefix);
+    bytes
+}
+
+/// Encode an IPv6 prefix component: type, length, offset, pattern
+fn encode_prefix_v6_component(ctype: ComponentType, prefix: &PrefixV6) -> Vec<u8> {
+    let mut bytes = vec![ctype as u8, prefix.length, prefix.offset];
+    bytes.extend(&prefix.pattern);
     bytes
 }
 
@@ -444,6 +519,7 @@ mod tests {
     #[test]
     fn test_encode_flowspec_nlri() {
         let nlri = FlowSpecNlri {
+            afi: Afi::Ipv4,
             components: vec![Component::DestinationPort(vec![NumericMatch {
                 op: NumericOp {
                     end: true,
@@ -465,6 +541,7 @@ mod tests {
     #[test]
     fn test_build_update_announce() {
         let nlri = FlowSpecNlri {
+            afi: Afi::Ipv4,
             components: vec![Component::DestinationPort(vec![NumericMatch {
                 op: NumericOp {
                     end: true,
@@ -496,6 +573,7 @@ mod tests {
     #[test]
     fn test_build_update_withdraw() {
         let nlri = FlowSpecNlri {
+            afi: Afi::Ipv4,
             components: vec![Component::SourcePrefix(Prefix {
                 length: 24,
                 prefix: vec![10, 0, 0],
@@ -508,6 +586,100 @@ mod tests {
 
         // Should have MP_UNREACH_NLRI
         assert!(bytes.len() > 4);
+    }
+
+    fn announce_attrs(context: PathContext) -> Vec<crate::bgp::attributes::PathAttribute> {
+        use crate::bgp::command::parse_command;
+        let cmd = parse_command("announce flowspec destination-port =80 then discard").unwrap();
+        let mut builder = UpdateBuilder::with_context(context);
+        builder.announce(cmd.flowspec, cmd.action.unwrap());
+        let body = builder.build();
+        let attr_len = u16::from_be_bytes([body[2], body[3]]) as usize;
+        assert_eq!(body.len(), 4 + attr_len);
+        crate::bgp::attributes::parse_path_attributes(&body[4..]).unwrap()
+    }
+
+    #[test]
+    fn test_ibgp_path_attributes() {
+        use crate::bgp::attributes::PathAttribute;
+        let attrs = announce_attrs(PathContext::default());
+        assert!(attrs.contains(&PathAttribute::AsPath(vec![])));
+        assert!(attrs.contains(&PathAttribute::LocalPref(100)));
+    }
+
+    #[test]
+    fn test_ebgp_path_attributes() {
+        use crate::bgp::attributes::PathAttribute;
+        let attrs = announce_attrs(PathContext {
+            local_as: 65001,
+            ebgp: true,
+            peer_four_octet_as: true,
+        });
+        // AS_SEQUENCE of one 4-octet AS, and no LOCAL_PREF
+        assert!(attrs.contains(&PathAttribute::AsPath(vec![2, 1, 0, 0, 0xFD, 0xE9])));
+        assert!(!attrs.iter().any(|a| matches!(a, PathAttribute::LocalPref(_))));
+    }
+
+    #[test]
+    fn test_ebgp_to_two_octet_peer() {
+        use crate::bgp::attributes::PathAttribute;
+        let old_peer = |local_as| {
+            announce_attrs(PathContext {
+                local_as,
+                ebgp: true,
+                peer_four_octet_as: false,
+            })
+        };
+
+        // A small AS fits the 2-octet path; no AS4_PATH needed
+        let attrs = old_peer(65001);
+        assert!(attrs.contains(&PathAttribute::AsPath(vec![2, 1, 0xFD, 0xE9])));
+        assert!(!attrs.iter().any(|a| matches!(a, PathAttribute::Unknown { type_code: 17, .. })));
+
+        // A large AS: AS_TRANS in AS_PATH, the real number in AS4_PATH
+        let attrs = old_peer(4_200_000_001);
+        assert!(attrs.contains(&PathAttribute::AsPath(vec![2, 1, 0x5B, 0xA0])));
+        assert!(attrs.contains(&PathAttribute::Unknown {
+            type_code: 17,
+            data: vec![2, 1, 0xFA, 0x56, 0xEA, 0x01],
+        }));
+    }
+
+    #[test]
+    fn test_end_of_rib_marker() {
+        use crate::bgp::attributes::{parse_path_attributes, PathAttribute};
+        use crate::bgp::Safi;
+
+        let body = end_of_rib(Afi::Ipv6);
+        assert_eq!(&body[..4], &[0, 0, 0, 6]);
+        let attrs = parse_path_attributes(&body[4..]).unwrap();
+        assert_eq!(attrs.len(), 1);
+        let PathAttribute::MpUnreachNlri(unreach) = &attrs[0] else {
+            panic!("expected MP_UNREACH_NLRI");
+        };
+        assert_eq!((unreach.afi, unreach.safi), (Afi::Ipv6, Safi::FlowSpec));
+        assert!(unreach.withdrawn.is_empty());
+    }
+
+    #[test]
+    fn test_ipv6_nlri_roundtrip_and_afi() {
+        let nlri = FlowSpecNlri {
+            afi: Afi::Ipv6,
+            components: vec![Component::DestinationPrefixV6(PrefixV6 {
+                length: 32,
+                offset: 0,
+                pattern: vec![0x20, 0x01, 0x0d, 0xb8],
+            })],
+        };
+        let bytes = encode_flowspec_nlri(&nlri);
+        assert_eq!(bytes, vec![0x07, 0x01, 0x20, 0x00, 0x20, 0x01, 0x0d, 0xb8]);
+        assert_eq!(FlowSpecNlri::parse(&bytes, Afi::Ipv6).unwrap().0, nlri);
+
+        let mut builder = UpdateBuilder::new();
+        builder.withdraw(nlri);
+        let update = builder.build();
+        // withdrawn_len(2) attr_len(2) flags type len, then AFI = 2
+        assert_eq!(&update[7..10], &[0x00, 0x02, 0x85]);
     }
 
     #[test]
