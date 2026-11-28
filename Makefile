@@ -1,4 +1,4 @@
-.PHONY: fmt fix compile-musl test test-xdp
+.PHONY: fmt fix compile-musl test test-xdp test-e2e
 
 fmt:
 	cargo +nightly fmt
@@ -19,3 +19,10 @@ test-xdp:
 	cargo test --no-run
 	sudo $$(cargo test --no-run 2>&1 | grep -o 'target/debug/deps/flowspecd-[0-9a-f]*' | tail -1) \
 		kernel_tests --ignored --test-threads=1 --nocapture
+
+# Runs flowspecd against real BGP implementations on loopback (no root).
+# Needs gobgpd/gobgp and exabgp on PATH, or GOBGP_DIR / EXABGP_BIN set;
+# the tests for a missing one are skipped.
+test-e2e:
+	cargo build
+	cd tests/e2e && python3 -m unittest -v

@@ -156,6 +156,8 @@ const NUMERIC_FIELDS: &[NumericField] = &[
 /// A bitmask match field: keyword, flag names, error constructor
 struct BitmaskField {
     name: &'static str,
+    /// Bits the field has; raw `0x..` values may not set any other
+    bits: u64,
     flags: &'static [(&'static str, u64)],
     /// Names standing for a whole term: (name, not, match, value)
     aliases: &'static [(&'static str, bool, bool, u64)],
@@ -165,6 +167,7 @@ struct BitmaskField {
 
 const TCP_FLAGS: BitmaskField = BitmaskField {
     name: "tcp-flags",
+    bits: 0x0FFF,
     flags: &[
         ("fin", 0x01),
         ("syn", 0x02),
@@ -184,6 +187,7 @@ const TCP_FLAGS: BitmaskField = BitmaskField {
 
 const FRAGMENT: BitmaskField = BitmaskField {
     name: "fragment",
+    bits: 0x0F,
     flags: &[
         ("dont-fragment", 0x01),
         ("is-fragment", 0x02),
@@ -321,6 +325,20 @@ fn parse_match<'a, 'b>(
     } else {
         Afi::Ipv4
     };
+
+    // IPv6 has no Don't Fragment bit; its position must be sent as zero
+    // (RFC 8956 Section 3.6)
+    if afi == Afi::Ipv6 {
+        for component in &components {
+            if let Component::Fragment(matches) = component {
+                if matches.iter().any(|m| m.value & 0x01 != 0) {
+                    return Err(ParseError::InvalidFragment(
+                        "dont-fragment does not exist in IPv6".to_string(),
+                    ));
+                }
+            }
+        }
+    }
 
     // Wire order, so the text form and the encoding agree
     components.sort_by_key(Component::type_code);
@@ -525,7 +543,9 @@ fn parse_flag(field: &BitmaskField, name: &str) -> Option<u64> {
         return Some(*bits);
     }
     let hex = name.strip_prefix("0x")?;
-    u64::from_str_radix(hex, 16).ok().filter(|bits| *bits <= 0xFFFF)
+    u64::from_str_radix(hex, 16)
+        .ok()
+        .filter(|bits| bits & !field.bits == 0)
 }
 
 /// Parse an IPv6 prefix: "2001:db8::/32", or "addr/length/offset" to match
@@ -613,10 +633,12 @@ fn parse_action(tokens: &[&str]) -> Result<TrafficAction, ParseError> {
             as_number: 0,
             rate: 0.0,
         }),
+        // Accept and stop: a traffic-action with the T bit clear. (With the
+        // bit set, a compliant receiver goes on to evaluate later rules.)
         "accept" => Ok(TrafficAction::Action {
             _reserved: 0,
             sample: false,
-            terminal: true,
+            non_terminal: false,
         }),
         "rate-limit" => {
             if tokens.len() < 2 {
@@ -625,6 +647,11 @@ fn parse_action(tokens: &[&str]) -> Result<TrafficAction, ParseError> {
             let rate: f32 = tokens[1]
                 .parse()
                 .map_err(|_| ParseError::InvalidNumber(tokens[1].to_string()))?;
+            // "On encoding, the traffic-rate MUST NOT be negative"
+            // (RFC 8955 Section 7.1); NaN and infinity are not rates
+            if !rate.is_finite() || rate < 0.0 {
+                return Err(ParseError::OutOfRange(format!("rate-limit {}", tokens[1])));
+            }
             Ok(TrafficAction::RateBytes { as_number: 0, rate })
         }
         "mark" => {
@@ -996,6 +1023,27 @@ mod tests {
     }
 
     #[test]
+    fn test_bits_a_field_does_not_have_are_refused() {
+        // Fragment is one octet with four defined bits
+        assert!(matches!(error("fragment 0x10"), ParseError::InvalidFragment(_)));
+        assert!(matches!(error("fragment 0x100"), ParseError::InvalidFragment(_)));
+        assert!(parse_command("announce flowspec fragment 0x0f then discard").is_ok());
+        // TCP flags are twelve bits
+        assert!(matches!(error("tcp-flags 0x1000"), ParseError::InvalidTcpFlags(_)));
+        assert!(parse_command("announce flowspec tcp-flags 0x800 then discard").is_ok());
+        // No Don't Fragment in IPv6
+        assert!(matches!(
+            error("destination 2001:db8::/32 fragment dont-fragment"),
+            ParseError::InvalidFragment(_)
+        ));
+        assert!(matches!(
+            error("destination 2001:db8::/32 fragment 0x03"),
+            ParseError::InvalidFragment(_)
+        ));
+        assert!(parse_command("announce flowspec destination 2001:db8::/32 fragment is-fragment").is_ok());
+    }
+
+    #[test]
     fn test_missing_values() {
         assert_eq!(error("destination-port"), ParseError::MissingValue("destination-port".into()));
         assert_eq!(error("destination-port [ ]"), ParseError::MissingValue("destination-port".into()));
@@ -1035,7 +1083,7 @@ mod tests {
         };
         assert!(matches!(action("rate-limit 1000000"), TrafficAction::RateBytes { rate, .. } if rate == 1000000.0));
         assert!(matches!(action("mark 46"), TrafficAction::TrafficMarking { dscp: 46, .. }));
-        assert!(matches!(action("accept"), TrafficAction::Action { terminal: true, .. }));
+        assert!(matches!(action("accept"), TrafficAction::Action { non_terminal: false, .. }));
         assert!(matches!(
             action("redirect 65001:100"),
             TrafficAction::RedirectAs2 { as_number: 65001, value: 100 }
