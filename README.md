@@ -35,6 +35,14 @@ flowspecd --connect 10.0.0.2:179 --my-as 65001 --pipe /tmp/flowspec.pipe
 - `--dry-run`: Print nft commands without executing
 - `--metrics-port`: Prometheus metrics port (disabled if not set)
 - `--pipe`: Path to command pipe (FIFO) for runtime FlowSpec injection
+- `--restart-delay`: Seconds to wait before starting a new session after one ends (default: 5)
+
+### Lifecycle
+
+- The daemon keeps running when a session ends: it removes the rules learned from that session and starts a new one after `--restart-delay`.
+- On SIGINT/SIGTERM or a `shutdown` command it sends a NOTIFICATION (Cease) to the peer, removes all installed rules and exits.
+- Rules announced through the pipe are remembered and sent again whenever a session is established, including ones given before the first session.
+- After a crash or `kill -9` the rules stay in place until the next start, which begins from an empty table.
 
 ### Named Pipe Commands
 

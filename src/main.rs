@@ -15,7 +15,12 @@ use bgp::Update;
 use clap::Parser;
 use rib::Rib;
 use rule::Rule;
+use std::error::Error;
+use std::time::Duration;
+
 use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::net::unix::pipe;
+use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::sync::mpsc;
 
 #[derive(Parser, Debug)]
@@ -53,6 +58,10 @@ struct Args {
     /// Path to command pipe (FIFO) for runtime FlowSpec injection
     #[arg(long)]
     pipe: Option<String>,
+
+    /// Seconds to wait before starting a new session after one ends
+    #[arg(long, default_value_t = 5)]
+    restart_delay: u64,
 }
 
 /// Parse BGP ID from dotted decimal (10.0.0.1) or hex (0x0A000001)
@@ -75,73 +84,95 @@ fn parse_bgp_id(s: &str) -> Result<u32, String> {
     }
 }
 
-/// Create a named pipe (FIFO) at the given path
-fn create_fifo(path: &str) -> Result<(), Box<dyn std::error::Error>> {
+/// Create a named pipe (FIFO) at the given path, or reuse one already there
+fn create_fifo(path: &str) -> Result<(), Box<dyn Error>> {
     use nix::sys::stat::Mode;
     use nix::unistd::mkfifo;
+    use std::os::unix::fs::FileTypeExt;
 
-    // Remove existing file if present
-    let _ = std::fs::remove_file(path);
-
-    // Create FIFO with read/write permissions for owner
-    mkfifo(path, Mode::S_IRUSR | Mode::S_IWUSR)?;
-
-    Ok(())
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_fifo() => Ok(()),
+        // Never delete something that is not ours
+        Ok(_) => Err(format!("{} exists and is not a FIFO", path).into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Read/write for the owner only: whoever can write can inject rules
+            mkfifo(path, Mode::S_IRUSR | Mode::S_IWUSR)?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Command reader task - reads from FIFO and sends parsed commands to channel
 async fn command_reader_loop(path: String, tx: mpsc::Sender<PipeCommand>) {
+    // Opening the FIFO read-write means we hold a writer ourselves: the open
+    // does not wait for one, and reads do not hit EOF each time an external
+    // writer closes. It is also a real async read, so nothing blocks exit.
+    let receiver = match pipe::OpenOptions::new().read_write(true).open_receiver(&path) {
+        Ok(receiver) => receiver,
+        Err(e) => {
+            eprintln!("Pipe: Failed to open {}: {}", path, e);
+            return;
+        }
+    };
+    let mut lines = BufReader::new(receiver).lines();
+
     loop {
-        // Open FIFO for reading (blocks until a writer connects)
-        match tokio::fs::File::open(&path).await {
-            Ok(file) => {
-                let mut reader = BufReader::new(file);
-                let mut line = String::new();
-
-                loop {
-                    line.clear();
-                    match reader.read_line(&mut line).await {
-                        Ok(0) => {
-                            // EOF - writer closed, reopen the FIFO
-                            eprintln!("Pipe: Writer disconnected, waiting for new writer...");
-                            break;
-                        }
-                        Ok(_) => {
-                            let trimmed = line.trim();
-                            if trimmed.is_empty() || trimmed.starts_with('#') {
-                                continue;
-                            }
-
-                            match parse_pipe_command(trimmed) {
-                                Ok(cmd) => {
-                                    eprintln!("Pipe: Received command: {:?}", cmd);
-                                    if tx.send(cmd).await.is_err() {
-                                        eprintln!("Pipe: Receiver dropped, stopping reader");
-                                        return;
-                                    }
-                                }
-                                Err(e) => {
-                                    eprintln!("Pipe: Parse error: {}", e);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("Pipe: Read error: {}", e);
-                            break;
-                        }
-                    }
-                }
+        let line = match lines.next_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) => return,
+            // A line that is not UTF-8 is skipped, not fatal
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                eprintln!("Pipe: Ignoring line: {}", e);
+                continue;
             }
             Err(e) => {
-                eprintln!("Pipe: Failed to open {}: {}", path, e);
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                eprintln!("Pipe: Read error: {}", e);
+                return;
             }
+        };
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        match parse_pipe_command(trimmed) {
+            Ok(cmd) => {
+                eprintln!("Pipe: Received command: {:?}", cmd);
+                if tx.send(cmd).await.is_err() {
+                    return;
+                }
+            }
+            Err(e) => eprintln!("Pipe: Parse error: {}", e),
+        }
+    }
+}
+
+/// Feed one event to the FSM and run the resulting actions to completion
+async fn drive(fsm: &mut Fsm, event: FsmEvent) -> Result<(), bgp::fsm::FsmError> {
+    let mut action = fsm.handle_event(event);
+    while let Some(follow_up) = fsm.execute_action(action).await? {
+        action = fsm.handle_event(follow_up);
+    }
+    Ok(())
+}
+
+/// Remove every installed rule. Returns false if the backend refused, in
+/// which case the caller should try again later.
+fn flush_rules<B: Backend>(rib: &mut Rib, backend: &mut B) -> bool {
+    rib.clear();
+    match backend.commit(&[]) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("Failed to remove installed rules: {}", e);
+            false
         }
     }
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
 
     // Start from an empty ruleset. This also clears rules left behind by a
@@ -165,93 +196,144 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         FsmConfig::new(args.my_as, args.bgp_id, args.hold_time).with_listen(args.listen.clone())
     };
 
-    // Create FSM
     let mut fsm = Fsm::new(config);
 
     // Set up command pipe if configured
     if let Some(ref pipe_path) = args.pipe {
         create_fifo(pipe_path)?;
-        println!("Command pipe created at: {}", pipe_path);
+        println!("Command pipe: {}", pipe_path);
 
-        // Create channel for commands
         let (cmd_tx, cmd_rx) = mpsc::channel(100);
-
-        // Spawn command reader task
-        let path = pipe_path.clone();
-        tokio::spawn(async move {
-            command_reader_loop(path, cmd_tx).await;
-        });
-
-        // Set command receiver on FSM
+        tokio::spawn(command_reader_loop(pipe_path.clone(), cmd_tx));
         fsm.set_command_receiver(cmd_rx);
     }
 
-    // Send initial start event
+    let mut rib = Rib::new();
+    let result = run(&args, &mut fsm, &mut rib, &mut backend).await;
+
+    // Whatever ended the daemon, do not leave filtering behind that nothing
+    // is maintaining any more
+    println!("Removing installed rules");
+    flush_rules(&mut rib, &mut backend);
+    if let Some(ref pipe_path) = args.pipe {
+        let _ = std::fs::remove_file(pipe_path);
+    }
+
+    result
+}
+
+/// Wait for SIGINT or SIGTERM
+async fn shutdown_signal(sigint: &mut Signal, sigterm: &mut Signal) {
+    tokio::select! {
+        _ = sigint.recv() => {}
+        _ = sigterm.recv() => {}
+    }
+}
+
+/// Run BGP sessions one after another until told to stop.
+///
+/// A session that ends for any reason takes its rules with it (the routes
+/// are gone, RFC 4271 Section 8.2.2), and a new one is started after
+/// `--restart-delay`. Returns on SIGINT/SIGTERM or a `shutdown` command.
+async fn run<B: Backend>(
+    args: &Args,
+    fsm: &mut Fsm,
+    rib: &mut Rib,
+    backend: &mut B,
+) -> Result<(), Box<dyn Error>> {
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let mut sigterm = signal(SignalKind::terminate())?;
+
     let start_event = if args.connect.is_some() {
         FsmEvent::ManualStart
     } else {
         FsmEvent::ManualStartWithPassiveTcp
     };
+    let restart_delay = Duration::from_secs(args.restart_delay);
 
-    // Process initial start event and any follow-up events
-    let mut action = fsm.handle_event(start_event);
+    let mut first_start = true;
+    // True while rules of an ended session could not be removed
+    let mut flush_pending = false;
+
     loop {
-        match fsm.execute_action(action).await? {
-            Some(follow_up_event) => {
-                action = fsm.handle_event(follow_up_event);
+        if let Err(e) = drive(fsm, start_event.clone()).await {
+            // A bad listen address is a configuration error, not something
+            // to retry forever
+            if first_start {
+                return Err(format!("cannot start BGP session: {}", e).into());
             }
-            None => break,
+            eprintln!("Failed to start session: {}", e);
         }
-    }
+        first_start = false;
 
-    println!("FSM started in state: {}", fsm.state());
-    println!("Waiting for BGP session...\n");
+        if fsm.state() != FsmState::Idle {
+            println!("Waiting for BGP session ({})...", fsm.state());
+        }
 
-    // Rules currently installed, keyed by NLRI
-    let mut rib = Rib::new();
+        while fsm.state() != FsmState::Idle {
+            let result = tokio::select! {
+                _ = shutdown_signal(&mut sigint, &mut sigterm) => {
+                    println!("Signal received, shutting down");
+                    // Tell the peer before going away (NOTIFICATION Cease)
+                    let _ = drive(fsm, FsmEvent::ManualStop).await;
+                    return Ok(());
+                }
+                result = fsm.run_once() => result,
+            };
 
-    // Main FSM event loop
-    loop {
-        match fsm.run_once().await {
-            Ok(FsmAction::ProcessUpdate(update)) => {
-                handle_update(&update, &mut rib, &mut backend);
-            }
-            Ok(FsmAction::SessionEstablished) => {
-                if let Some(peer) = fsm.peer_open() {
-                    println!("Session established!");
-                    println!("  Peer AS: {}", peer.my_as);
-                    println!("  Peer BGP ID: {:08X}", peer.bgp_id);
+            match result {
+                Ok(FsmAction::ProcessUpdate(update)) => handle_update(&update, rib, backend),
+                Ok(FsmAction::SessionEstablished) => {
+                    if let Some(peer) = fsm.peer_open() {
+                        println!("Session established!");
+                        println!("  Peer AS: {}", peer.my_as);
+                        println!("  Peer BGP ID: {:08X}", peer.bgp_id);
+                    }
                     if let Some(hold_time) = fsm.negotiated_hold_time() {
                         println!("  Negotiated hold time: {} seconds", hold_time.as_secs());
                     }
-                    if let Some(ref pipe_path) = args.pipe {
-                        println!("\nReady to receive commands via: {}", pipe_path);
-                        println!("Example: echo 'announce flowspec destination-port =80 then discard' > {}", pipe_path);
+                    if let Err(e) = fsm.advertise_local_routes().await {
+                        eprintln!("Failed to announce local routes: {}", e);
+                        let _ = drive(fsm, FsmEvent::TcpConnectionFails).await;
                     }
-                    println!("\nWaiting for UPDATE messages...\n");
+                }
+                Ok(FsmAction::PeerNotification(notification)) => {
+                    println!("Peer sent NOTIFICATION: {}", notification);
+                }
+                Ok(_) => {
+                    // Other actions handled internally
+                }
+                Err(e) => {
+                    // Typically a failed write: the connection is gone but
+                    // the FSM has not seen that yet
+                    eprintln!("FSM error: {}", e);
+                    let _ = drive(fsm, FsmEvent::TcpConnectionFails).await;
                 }
             }
-            Ok(FsmAction::PeerNotification(notification)) => {
-                println!("Peer sent NOTIFICATION: {}", notification);
-                break;
-            }
-            Ok(_) => {
-                // Other actions handled internally
-            }
-            Err(e) => {
-                eprintln!("FSM error: {}", e);
-                break;
-            }
         }
 
-        // Check if we've transitioned back to Idle (session ended)
-        if fsm.state() == FsmState::Idle {
-            println!("Session ended, FSM returned to Idle state");
-            break;
+        if !rib.is_empty() {
+            println!("Session ended, removing {} rules", rib.len());
+            flush_pending = true;
+        }
+        if flush_pending {
+            flush_pending = !flush_rules(rib, backend);
+        }
+
+        if fsm.shutdown_requested() {
+            println!("Shutdown requested");
+            return Ok(());
+        }
+
+        println!("Session ended, restarting in {} seconds", args.restart_delay);
+        tokio::select! {
+            _ = shutdown_signal(&mut sigint, &mut sigterm) => {
+                println!("Signal received, shutting down");
+                return Ok(());
+            }
+            _ = tokio::time::sleep(restart_delay) => {}
         }
     }
-
-    Ok(())
 }
 
 /// Handle received UPDATE message
