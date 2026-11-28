@@ -2,19 +2,19 @@
 //!
 //! BGP identifies a route by its NLRI: announcing an NLRI again replaces the
 //! earlier route, and a withdrawal names the NLRI only. The [`Rib`] applies
-//! those semantics and reports what a backend has to change as a result.
+//! those semantics and hands out the resulting ruleset in evaluation order.
 
 use std::collections::HashMap;
 
-use crate::bgp::flowspec::FlowSpecNlri;
+use crate::bgp::flowspec::{precedence, FlowSpecNlri};
 use crate::rule::Rule;
 
-/// What a backend must do after an announcement
+/// How an announcement changed the table
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct RibChange {
-    /// Rule to remove (the one this announcement replaces)
+    /// Rule that was replaced or dropped
     pub removed: Option<Rule>,
-    /// Rule to install
+    /// Rule that was added
     pub installed: Option<Rule>,
 }
 
@@ -59,6 +59,14 @@ impl Rib {
 
     pub fn len(&self) -> usize {
         self.routes.len()
+    }
+
+    /// All rules in evaluation order: the first one that matches a packet
+    /// decides (RFC 8955 Section 5.1)
+    pub fn ordered(&self) -> Vec<Rule> {
+        let mut routes: Vec<(&FlowSpecNlri, &Rule)> = self.routes.iter().collect();
+        routes.sort_by(|a, b| precedence(a.0, b.0));
+        routes.into_iter().map(|(_, rule)| rule.clone()).collect()
     }
 }
 
@@ -131,6 +139,29 @@ mod tests {
         assert_eq!(rib.len(), 0);
         // ...and an uncompilable route for an unknown NLRI changes nothing
         assert!(rib.announce(&nlri(81), None).is_noop());
+    }
+
+    #[test]
+    fn test_ordered_by_precedence_not_arrival() {
+        let prefix = |len: u8, bytes: &[u8]| FlowSpecNlri {
+            afi: Afi::Ipv4,
+            components: vec![Component::DestinationPrefix(crate::bgp::Prefix {
+                length: len,
+                prefix: bytes.to_vec(),
+            })],
+        };
+        let net = prefix(8, &[10]);
+        let host = prefix(32, &[10, 0, 0, 1]);
+
+        let mut rib = Rib::new();
+        // The broad rule arrives first...
+        for n in [&nlri(80), &net, &host] {
+            rib.announce(n, Some(Rule::compile(n, &DISCARD).unwrap()));
+        }
+        // ...but the host route is evaluated first, the port-only rule last
+        let ids: Vec<_> = rib.ordered().iter().map(|r| r.id).collect();
+        let id = |n: &FlowSpecNlri| Rule::compile(n, &DISCARD).unwrap().id;
+        assert_eq!(ids, vec![id(&host), id(&net), id(&nlri(80))]);
     }
 
     #[test]

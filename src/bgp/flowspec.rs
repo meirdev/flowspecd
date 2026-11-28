@@ -1,5 +1,8 @@
+use std::cmp::Ordering;
+
 use deku::prelude::*;
 
+use super::update_builder::encode_component;
 use super::{Afi, Prefix, IPV6_MAX_PREFIX_LEN};
 
 /// FlowSpec component types (RFC 8955 Section 4, RFC 8956 Section 3)
@@ -331,6 +334,80 @@ impl FlowSpecNlri {
     }
 }
 
+/// Order two FlowSpec NLRIs by precedence (RFC 8955 Section 5.1, RFC 8956
+/// Section 3.8). `Less` means `a` is evaluated before `b`.
+///
+/// Components are compared pairwise in type order:
+/// - the lower component type comes first, and an NLRI that still has
+///   components when the other has run out comes first;
+/// - prefixes: lower offset first (IPv6), then the lower address over the
+///   common bits, then the longer prefix;
+/// - other components: byte-wise comparison of their encoding, lower first,
+///   and on a common start the longer encoding first.
+///
+/// IPv4 and IPv6 rules never match the same packet; IPv4 sorts first only to
+/// make the order total.
+pub fn precedence(a: &FlowSpecNlri, b: &FlowSpecNlri) -> Ordering {
+    if a.afi != b.afi {
+        return (a.afi as u16).cmp(&(b.afi as u16));
+    }
+
+    let (mut a_components, mut b_components) = (a.components.iter(), b.components.iter());
+    loop {
+        let (x, y) = match (a_components.next(), b_components.next()) {
+            (None, None) => return Ordering::Equal,
+            (Some(_), None) => return Ordering::Less,
+            (None, Some(_)) => return Ordering::Greater,
+            (Some(x), Some(y)) => (x, y),
+        };
+
+        let by_type = x.type_code().cmp(&y.type_code());
+        if by_type != Ordering::Equal {
+            return by_type;
+        }
+
+        let by_value = match (x, y) {
+            (Component::DestinationPrefix(p), Component::DestinationPrefix(q))
+            | (Component::SourcePrefix(p), Component::SourcePrefix(q)) => {
+                prefix_precedence(&p.prefix, p.length, &q.prefix, q.length)
+            }
+            (Component::DestinationPrefixV6(p), Component::DestinationPrefixV6(q))
+            | (Component::SourcePrefixV6(p), Component::SourcePrefixV6(q)) => {
+                p.offset.cmp(&q.offset).then_with(|| {
+                    prefix_precedence(
+                        &p.pattern,
+                        p.length.saturating_sub(p.offset),
+                        &q.pattern,
+                        q.length.saturating_sub(q.offset),
+                    )
+                })
+            }
+            _ => {
+                // Skip the type byte: only the operator/value bytes compare
+                let (x, y) = (encode_component(x), encode_component(y));
+                let common = x.len().min(y.len());
+                x[1..common]
+                    .cmp(&y[1..common])
+                    .then_with(|| y.len().cmp(&x.len()))
+            }
+        };
+        if by_value != Ordering::Equal {
+            return by_value;
+        }
+    }
+}
+
+/// Compare two prefixes given as left-aligned bits: the lower value over the
+/// common length first, then the longer (more specific) prefix
+fn prefix_precedence(a: &[u8], a_bits: u8, b: &[u8], b_bits: u8) -> Ordering {
+    let bit = |data: &[u8], i: usize| data.get(i / 8).map_or(0, |byte| (byte >> (7 - i % 8)) & 1);
+    let common = a_bits.min(b_bits) as usize;
+    (0..common)
+        .map(|i| bit(a, i).cmp(&bit(b, i)))
+        .find(|ordering| *ordering != Ordering::Equal)
+        .unwrap_or_else(|| b_bits.cmp(&a_bits))
+}
+
 /// Traffic action extended community (RFC 8955 Section 7)
 #[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
 #[deku(id_type = "u16", endian = "big")]
@@ -535,6 +612,67 @@ mod tests {
         assert!(parse4(&[0x06, 0x05, 0x81, 0x50, 0x05, 0x81, 0x51]).is_err());
         // protocol (3) then dest-port (5): fine
         assert!(parse4(&[0x06, 0x03, 0x81, 0x06, 0x05, 0x81, 0x50]).is_ok());
+    }
+
+    fn nlri4(components: &[u8]) -> FlowSpecNlri {
+        let mut data = vec![components.len() as u8];
+        data.extend_from_slice(components);
+        parse4(&data).unwrap().0
+    }
+
+    #[test]
+    fn test_precedence_prefixes() {
+        let net24 = nlri4(&[0x01, 0x18, 10, 0, 0]);
+        let host = nlri4(&[0x01, 0x20, 10, 0, 0, 1]);
+        let other24 = nlri4(&[0x01, 0x18, 10, 0, 1]);
+
+        // The more specific prefix is evaluated first
+        assert_eq!(precedence(&host, &net24), Ordering::Less);
+        assert_eq!(precedence(&net24, &host), Ordering::Greater);
+        // Disjoint prefixes: lower address first, even against a longer one
+        assert_eq!(precedence(&net24, &other24), Ordering::Less);
+        assert_eq!(precedence(&host, &other24), Ordering::Less);
+        assert_eq!(precedence(&host, &host), Ordering::Equal);
+    }
+
+    #[test]
+    fn test_precedence_component_types() {
+        let dst = nlri4(&[0x01, 0x18, 10, 0, 0]);
+        let dst_and_port = nlri4(&[0x01, 0x18, 10, 0, 0, 0x05, 0x81, 0x50]);
+        let port_only = nlri4(&[0x05, 0x81, 0x50]);
+        let proto_only = nlri4(&[0x03, 0x81, 0x06]);
+
+        // Lower component type first
+        assert_eq!(precedence(&dst, &port_only), Ordering::Less);
+        assert_eq!(precedence(&proto_only, &port_only), Ordering::Less);
+        // Same start: the rule with more components is more specific
+        assert_eq!(precedence(&dst_and_port, &dst), Ordering::Less);
+    }
+
+    #[test]
+    fn test_precedence_numeric_components() {
+        let port80 = nlri4(&[0x05, 0x81, 0x50]);
+        let port81 = nlri4(&[0x05, 0x81, 0x51]);
+        let port80_or_443 = nlri4(&[0x05, 0x01, 0x50, 0x91, 0x01, 0xbb]);
+
+        assert_eq!(precedence(&port80, &port81), Ordering::Less);
+        // 0x01 < 0x81 in the first operator byte
+        assert_eq!(precedence(&port80_or_443, &port80), Ordering::Less);
+    }
+
+    #[test]
+    fn test_precedence_ipv6() {
+        let p32 = parse6(&[0x07, 0x01, 0x20, 0x00, 0x20, 0x01, 0x0d, 0xb8]).unwrap().0;
+        let p48 = parse6(&[0x09, 0x01, 0x30, 0x00, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01])
+            .unwrap()
+            .0;
+        let offset = parse6(&[0x04, 0x01, 0x48, 0x40, 0x12]).unwrap().0;
+
+        assert_eq!(precedence(&p48, &p32), Ordering::Less);
+        // Lower offset first
+        assert_eq!(precedence(&p32, &offset), Ordering::Less);
+        // Families do not interleave
+        assert_eq!(precedence(&nlri4(&[0x05, 0x81, 0x50]), &p48), Ordering::Less);
     }
 
     #[test]

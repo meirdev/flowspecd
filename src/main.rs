@@ -144,13 +144,11 @@ async fn command_reader_loop(path: String, tx: mpsc::Sender<PipeCommand>) {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
-    // Initialize nftables backend
-    let mut nft = Nftables::new();
-    if !args.dry_run {
-        if let Err(e) = nft.init() {
-            eprintln!("Warning: Failed to initialize nftables: {}", e);
-            eprintln!("Running in dry-run mode");
-        }
+    // Start from an empty ruleset. This also clears rules left behind by a
+    // previous run, and fails early if nftables cannot be programmed.
+    let mut backend = Nftables::new(args.dry_run);
+    if let Err(e) = backend.commit(&[]) {
+        return Err(format!("cannot initialize nftables: {}", e).into());
     }
 
     // Start metrics server if port is configured
@@ -216,7 +214,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         match fsm.run_once().await {
             Ok(FsmAction::ProcessUpdate(update)) => {
-                handle_update(&update, &mut rib, &mut nft, args.dry_run);
+                handle_update(&update, &mut rib, &mut backend);
             }
             Ok(FsmAction::SessionEstablished) => {
                 if let Some(peer) = fsm.peer_open() {
@@ -257,7 +255,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Handle received UPDATE message
-fn handle_update(update: &Update, rib: &mut Rib, nft: &mut Nftables, dry_run: bool) {
+fn handle_update<B: Backend>(update: &Update, rib: &mut Rib, backend: &mut B) {
     println!("Received UPDATE");
     let parsed = update.parse_attributes().and_then(|attrs| {
         let announced = extract_flowspec(&attrs)?;
@@ -275,10 +273,15 @@ fn handle_update(update: &Update, rib: &mut Rib, nft: &mut Nftables, dry_run: bo
         }
     };
 
+    let mut changed = false;
+
     for nlri in &withdrawn {
         println!("  FlowSpec WITHDRAW: {:?}", nlri.components);
         match rib.withdraw(nlri) {
-            Some(rule) => uninstall(&rule, nft, dry_run),
+            Some(rule) => {
+                println!("  Removing rule {}", rule.id);
+                changed = true;
+            }
             None => println!("  No rule installed for this NLRI"),
         }
     }
@@ -297,72 +300,39 @@ fn handle_update(update: &Update, rib: &mut Rib, nft: &mut Nftables, dry_run: bo
 
     for nlri in &announced {
         println!("  FlowSpec ADD: {:?}", nlri.components);
+
+        // A rule enters the table only if it compiles and the backend can
+        // enforce it exactly; otherwise the route is treated as absent
         let rule = match Rule::compile(nlri, &communities) {
-            Ok(rule) => {
-                println!("  Rule {}: {:?}", rule.id, rule.action);
-                Some(rule)
-            }
+            Ok(rule) => match backend.check(&rule) {
+                Ok(()) => {
+                    println!("  Rule {}: {:?}", rule.id, rule.action);
+                    Some(rule)
+                }
+                Err(e) => {
+                    eprintln!("  Not installing {}: {}", rule.id, e);
+                    None
+                }
+            },
             Err(e) => {
                 eprintln!("  Not installing: {}", e);
                 None
             }
         };
 
-        let change = rib.announce(nlri, rule);
-        if change.is_noop() {
-            println!("  No change");
-            continue;
-        }
-        if let Some(old) = &change.removed {
-            uninstall(old, nft, dry_run);
-        }
-        if let Some(new) = &change.installed {
-            if !install(new, nft, dry_run) {
-                // Keep the table in step with what is really installed
-                rib.withdraw(nlri);
-            }
+        if !rib.announce(nlri, rule).is_noop() {
+            changed = true;
         }
     }
 
-    println!("  Rules installed: {}", rib.len());
-}
-
-/// Install a rule in the backend; returns false if it could not be installed
-fn install(rule: &Rule, nft: &mut Nftables, dry_run: bool) -> bool {
-    if dry_run {
-        return match nft.commands_for_rule(rule) {
-            Ok(commands) => {
-                for command in commands {
-                    println!("  [dry-run] nft {}", command);
-                }
-                true
-            }
-            Err(e) => {
-                eprintln!("  [dry-run] Not installing {}: {}", rule.id, e);
-                false
-            }
-        };
-    }
-
-    match nft.apply(rule) {
-        Ok(()) => {
-            println!("  Applied {} to nftables", rule.id);
-            true
-        }
-        Err(e) => {
-            eprintln!("  Failed to apply {}: {}", rule.id, e);
-            false
-        }
-    }
-}
-
-fn uninstall(rule: &Rule, nft: &mut Nftables, dry_run: bool) {
-    if dry_run {
-        println!("  [dry-run] nft {}", nft.command_for_remove(rule));
+    if !changed {
+        println!("  No change");
         return;
     }
-    match nft.remove(rule) {
-        Ok(()) => println!("  Removed {} from nftables", rule.id),
-        Err(e) => eprintln!("  Failed to remove {}: {}", rule.id, e),
+
+    match backend.commit(&rib.ordered()) {
+        Ok(()) => println!("  Committed {} rules", rib.len()),
+        // The rule table stays as the desired state; the next commit retries
+        Err(e) => eprintln!("  Commit failed, installed rules are unchanged: {}", e),
     }
 }
