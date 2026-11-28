@@ -226,31 +226,13 @@ fn build_extended_communities(actions: &[&TrafficAction]) -> Vec<u8> {
     attr
 }
 
-/// Get the component type number for sorting
-fn component_type_number(component: &Component) -> u8 {
-    match component {
-        Component::DestinationPrefix(_) => 1,
-        Component::SourcePrefix(_) => 2,
-        Component::IpProtocol(_) => 3,
-        Component::Port(_) => 4,
-        Component::DestinationPort(_) => 5,
-        Component::SourcePort(_) => 6,
-        Component::IcmpType(_) => 7,
-        Component::IcmpCode(_) => 8,
-        Component::TcpFlags(_) => 9,
-        Component::PacketLength(_) => 10,
-        Component::Dscp(_) => 11,
-        Component::Fragment(_) => 12,
-    }
-}
-
 /// Encode a FlowSpec NLRI to bytes (length + components)
 fn encode_flowspec_nlri(nlri: &FlowSpecNlri) -> Vec<u8> {
     let mut components_bytes = Vec::new();
 
     // Sort components by type number (RFC 5575 requirement)
     let mut sorted_components: Vec<&Component> = nlri.components.iter().collect();
-    sorted_components.sort_by_key(|c| component_type_number(c));
+    sorted_components.sort_by_key(|c| c.type_code());
 
     for component in sorted_components {
         components_bytes.extend(encode_component(component));

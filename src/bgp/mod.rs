@@ -6,15 +6,19 @@ pub mod session;
 pub mod update_builder;
 
 use deku::prelude::*;
-use num_derive::ToPrimitive;
+use num_derive::{FromPrimitive, ToPrimitive};
 use num_traits::ToPrimitive;
 
 const BGP_VERSION: u8 = 4;
 const BGP_MARKER: [u8; 16] = [0xFF; 16];
 pub const BGP_HEADER_LEN: usize = 19;
+/// Maximum BGP message length (RFC 4271 Section 4.1)
+pub const BGP_MAX_MESSAGE_LEN: usize = 4096;
+/// Maximum IPv4 prefix length in bits
+pub const IPV4_MAX_PREFIX_LEN: u8 = 32;
 
 /// Address Family Identifier (RFC 4760)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ToPrimitive, DekuRead, DekuWrite)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromPrimitive, ToPrimitive, DekuRead, DekuWrite)]
 #[deku(id_type = "u16", endian = "big")]
 #[repr(u16)]
 pub enum Afi {
@@ -23,7 +27,7 @@ pub enum Afi {
 }
 
 /// Subsequent Address Family Identifier (RFC 4760)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ToPrimitive, DekuRead, DekuWrite)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromPrimitive, ToPrimitive, DekuRead, DekuWrite)]
 #[deku(id_type = "u8")]
 #[repr(u8)]
 pub enum Safi {
@@ -171,8 +175,9 @@ impl std::fmt::Display for Notification {
 
 #[derive(Debug, Clone, PartialEq, Eq, DekuRead, DekuWrite)]
 pub struct Prefix {
+    #[deku(assert = "*length <= IPV4_MAX_PREFIX_LEN")]
     pub length: u8,
-    #[deku(count = "(length + 7) / 8")]
+    #[deku(count = "(*length as usize).div_ceil(8)")]
     pub prefix: Vec<u8>,
 }
 
@@ -400,14 +405,24 @@ impl Update {
             }
         }
 
-        // Validate withdrawn routes length doesn't exceed message
-        if self.withdrawn_len as usize > self.path_attributes.len() + 100 {
-            // Rough sanity check
-            return Err(UpdateValidationError {
-                subcode: 1, // Malformed Attribute List
-                data: vec![],
-                description: "Withdrawn routes length exceeds reasonable bounds".to_string(),
-            });
+        // FlowSpec NLRI must be well-formed (RFC 8955 Section 4.2)
+        for attr in &attrs {
+            let parsed = match attr {
+                attributes::PathAttribute::MpReachNlri(mp) if mp.is_ipv4_flowspec() => {
+                    mp.parse_flowspec()
+                }
+                attributes::PathAttribute::MpUnreachNlri(mp) if mp.is_ipv4_flowspec() => {
+                    mp.parse_flowspec()
+                }
+                _ => continue,
+            };
+            if let Err(e) = parsed {
+                return Err(UpdateValidationError {
+                    subcode: 9, // Optional Attribute Error
+                    data: vec![],
+                    description: format!("Malformed FlowSpec NLRI: {}", e),
+                });
+            }
         }
 
         Ok(attrs)
@@ -445,6 +460,60 @@ mod tests {
         let (_, prefix) = Prefix::from_bytes((&data, 0)).unwrap();
         assert_eq!(prefix.length, 24);
         assert_eq!(prefix.prefix, vec![0xC0, 0xA8, 0x01]);
+    }
+
+    #[test]
+    fn test_prefix_rejects_length_over_32() {
+        // Length 33 is not a valid IPv4 prefix; 255 used to overflow the byte count
+        assert!(Prefix::from_bytes((&[33, 1, 2, 3, 4, 5], 0)).is_err());
+        assert!(Prefix::from_bytes((&[255, 1, 2, 3, 4], 0)).is_err());
+    }
+
+    #[test]
+    fn test_prefix_truncated() {
+        assert!(Prefix::from_bytes((&[24, 0xC0, 0xA8], 0)).is_err());
+    }
+
+    #[test]
+    fn test_update_large_unicast_withdraw_is_valid() {
+        // 30 withdrawn /24s and no attributes is a legitimate UPDATE
+        let mut body = vec![0x00, 120];
+        for _ in 0..30 {
+            body.extend_from_slice(&[24, 10, 0, 0]);
+        }
+        body.extend_from_slice(&[0x00, 0x00]);
+        let (_, update) = Update::from_bytes((&body, 0)).unwrap();
+        assert_eq!(update.withdrawn_routes.len(), 30);
+        assert!(update.validate().is_ok());
+    }
+
+    #[test]
+    fn test_update_validation_malformed_flowspec() {
+        // MP_REACH_NLRI IPv4 FlowSpec whose NLRI claims 9 bytes but carries 3
+        let update = Update {
+            withdrawn_len: 0,
+            withdrawn_routes: vec![],
+            path_attr_len: 12,
+            path_attributes: vec![
+                0x80, 0x0E, 0x09, 0x00, 0x01, 0x85, 0x00, 0x00, 0x09, 0x05, 0x81, 0x50,
+            ],
+            nlri: vec![],
+        };
+        let err = update.validate().unwrap_err();
+        assert_eq!(err.subcode, 9);
+    }
+
+    #[test]
+    fn test_update_validation_attr_length_overrun() {
+        // ORIGIN claims 5 bytes but only 1 follows (used to panic)
+        let update = Update {
+            withdrawn_len: 0,
+            withdrawn_routes: vec![],
+            path_attr_len: 4,
+            path_attributes: vec![0x40, 0x01, 0x05, 0x00],
+            nlri: vec![],
+        };
+        assert_eq!(update.validate().unwrap_err().subcode, 1);
     }
 
     #[test]

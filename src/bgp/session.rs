@@ -4,17 +4,131 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::attributes::PathAttribute;
-use super::{ErrorCode, Header, MessageType, Notification, Open, Safi, Update, BGP_HEADER_LEN};
+use super::flowspec::FlowSpecNlri;
+use super::{
+    ErrorCode, Header, MessageType, Notification, Open, Update, BGP_HEADER_LEN, BGP_MARKER,
+    BGP_MAX_MESSAGE_LEN, BGP_VERSION,
+};
 
 #[derive(Debug, Error)]
 pub enum SessionError {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("Parse error: {0}")]
-    Parse(#[from] DekuError),
+    #[error("Encode error: {0}")]
+    Encode(#[from] DekuError),
+    #[error("Connection not synchronized (bad marker)")]
+    NotSynchronized,
+    #[error("Bad message length: {0}")]
+    BadLength(u16),
+    #[error("Bad message type: {0}")]
+    BadType(u8),
+    #[error("Malformed OPEN: {reason}")]
+    BadOpen {
+        /// Subcode for NOTIFICATION (ErrorCode::OpenMessage)
+        subcode: u8,
+        data: Vec<u8>,
+        reason: String,
+    },
+    #[error("Malformed UPDATE: {0}")]
+    BadUpdate(String),
+    #[error("Malformed NOTIFICATION: {0}")]
+    BadNotification(String),
 }
 
 pub type Result<T> = std::result::Result<T, SessionError>;
+
+/// Fixed part of an OPEN body: version, AS, hold time, BGP ID, opt params length
+const OPEN_MIN_BODY_LEN: usize = 10;
+/// Fixed part of an UPDATE body: withdrawn length + path attribute length
+const UPDATE_MIN_BODY_LEN: usize = 4;
+/// Fixed part of a NOTIFICATION body: error code + subcode
+const NOTIFICATION_MIN_BODY_LEN: usize = 2;
+
+/// Try to decode one BGP message from the front of `buf`.
+///
+/// Returns `Ok(None)` when more bytes are needed, otherwise the message and
+/// the number of bytes it occupied. Header checks follow RFC 4271 Section 6.1.
+pub fn decode_message(buf: &[u8]) -> Result<Option<(Message, usize)>> {
+    if buf.len() < BGP_HEADER_LEN {
+        return Ok(None);
+    }
+
+    if buf[..16] != BGP_MARKER {
+        return Err(SessionError::NotSynchronized);
+    }
+
+    let length = u16::from_be_bytes([buf[16], buf[17]]);
+    let total_len = length as usize;
+    if !(BGP_HEADER_LEN..=BGP_MAX_MESSAGE_LEN).contains(&total_len) {
+        return Err(SessionError::BadLength(length));
+    }
+    let body_len = total_len - BGP_HEADER_LEN;
+
+    let type_code = buf[18];
+    let length_ok = match type_code {
+        1 => body_len >= OPEN_MIN_BODY_LEN,
+        2 => body_len >= UPDATE_MIN_BODY_LEN,
+        3 => body_len >= NOTIFICATION_MIN_BODY_LEN,
+        4 => body_len == 0,
+        other => return Err(SessionError::BadType(other)),
+    };
+    if !length_ok {
+        return Err(SessionError::BadLength(length));
+    }
+
+    if buf.len() < total_len {
+        return Ok(None);
+    }
+    let body = &buf[BGP_HEADER_LEN..total_len];
+
+    let message = match type_code {
+        1 => Message::Open(decode_open(body)?),
+        2 => {
+            let (_, update) = Update::from_bytes((body, 0))
+                .map_err(|e| SessionError::BadUpdate(e.to_string()))?;
+            Message::Update(update)
+        }
+        3 => {
+            let (_, notification) = Notification::from_bytes((body, 0))
+                .map_err(|e| SessionError::BadNotification(e.to_string()))?;
+            Message::Notification(notification)
+        }
+        _ => Message::Keepalive,
+    };
+
+    Ok(Some((message, total_len)))
+}
+
+fn decode_open(body: &[u8]) -> Result<Open> {
+    if body[0] != BGP_VERSION {
+        return Err(SessionError::BadOpen {
+            subcode: 1, // Unsupported Version Number
+            data: vec![0, BGP_VERSION],
+            reason: format!("unsupported version {}", body[0]),
+        });
+    }
+
+    // Optional parameters must fill the rest of the message exactly
+    let opt_params_len = body[OPEN_MIN_BODY_LEN - 1] as usize;
+    if body.len() != OPEN_MIN_BODY_LEN + opt_params_len {
+        return Err(SessionError::BadOpen {
+            subcode: 0,
+            data: vec![],
+            reason: format!(
+                "optional parameters length {} does not match body length {}",
+                opt_params_len,
+                body.len()
+            ),
+        });
+    }
+
+    let (_, open) = Open::from_bytes((body, 0)).map_err(|e| SessionError::BadOpen {
+        subcode: 0,
+        data: vec![],
+        reason: e.to_string(),
+    })?;
+    Ok(open)
+}
 
 /// Received BGP message
 #[derive(Debug)]
@@ -28,6 +142,8 @@ pub enum Message {
 #[derive(Debug)]
 pub struct Session {
     stream: TcpStream,
+    /// Bytes received but not yet decoded into a message
+    read_buf: Vec<u8>,
     pub my_as: u16,
     pub bgp_id: u32,
     pub hold_time: u16,
@@ -37,6 +153,7 @@ impl Session {
     pub fn new(stream: TcpStream, my_as: u16, bgp_id: u32, hold_time: u16) -> Self {
         Self {
             stream,
+            read_buf: Vec::new(),
             my_as,
             bgp_id,
             hold_time,
@@ -113,89 +230,197 @@ impl Session {
         Ok(())
     }
 
-    async fn read_header(&mut self) -> Result<Header> {
-        let mut buf = [0u8; BGP_HEADER_LEN];
-        self.stream.read_exact(&mut buf).await?;
-        let (_, header) = Header::from_bytes((&buf, 0))?;
-        eprintln!(
-            "DEBUG: Read header - type:{:?} length:{}",
-            header.message_type, header.length
-        );
-        Ok(header)
-    }
-
-    async fn read_open(&mut self, body_len: usize) -> Result<Open> {
-        let mut buf = vec![0u8; body_len];
-        self.stream.read_exact(&mut buf).await?;
-        eprintln!(
-            "DEBUG: Received OPEN body ({} bytes): {:02X?}",
-            body_len, buf
-        );
-        let (_, open) = Open::from_bytes((&buf, 0))?;
-        eprintln!(
-            "DEBUG: Parsed OPEN - AS:{} BGP-ID:{:08X} Hold:{}",
-            open.my_as, open.bgp_id, open.hold_time
-        );
-        Ok(open)
-    }
-
-    /// Read any BGP message
+    /// Read the next BGP message.
+    ///
+    /// Cancellation safe: received bytes are kept in `read_buf` until a whole
+    /// message is available, so dropping this future (e.g. when a timer wins
+    /// a `select!`) never loses part of a message.
     pub async fn read_message(&mut self) -> Result<Message> {
-        let header = self.read_header().await?;
-        let body_len = header.length as usize - BGP_HEADER_LEN;
+        loop {
+            if let Some((message, used)) = decode_message(&self.read_buf)? {
+                self.read_buf.drain(..used);
+                return Ok(message);
+            }
 
-        match header.message_type {
-            MessageType::Open => {
-                let open = self.read_open(body_len).await?;
-                Ok(Message::Open(open))
+            let mut chunk = [0u8; BGP_MAX_MESSAGE_LEN];
+            let n = self.stream.read(&mut chunk).await?;
+            if n == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
             }
-            MessageType::Update => {
-                let mut buf = vec![0u8; body_len];
-                self.stream.read_exact(&mut buf).await?;
-                let (_, update) = Update::from_bytes((&buf, 0))?;
-                Ok(Message::Update(update))
-            }
-            MessageType::Notification => {
-                let mut buf = vec![0u8; body_len];
-                self.stream.read_exact(&mut buf).await?;
-                let (_, notification) = Notification::from_bytes((&buf, 0))?;
-                Ok(Message::Notification(notification))
-            }
-            MessageType::Keepalive => Ok(Message::Keepalive),
+            self.read_buf.extend_from_slice(&chunk[..n]);
         }
     }
 }
 
-/// Extract FlowSpec NLRIs from UPDATE path attributes (announcements)
-pub fn extract_flowspec(attrs: &[PathAttribute]) -> Vec<super::flowspec::FlowSpecNlri> {
+/// Extract IPv4 FlowSpec NLRIs from UPDATE path attributes (announcements)
+pub fn extract_flowspec(
+    attrs: &[PathAttribute],
+) -> std::result::Result<Vec<FlowSpecNlri>, DekuError> {
     let mut nlris = Vec::new();
-
     for attr in attrs {
         if let PathAttribute::MpReachNlri(mp) = attr {
-            if mp.safi == Safi::FlowSpec || mp.safi == Safi::FlowSpecVpn {
-                if let Ok(parsed) = mp.parse_flowspec() {
-                    nlris.extend(parsed);
-                }
+            if mp.is_ipv4_flowspec() {
+                nlris.extend(mp.parse_flowspec()?);
             }
         }
     }
-
-    nlris
+    Ok(nlris)
 }
 
-/// Extract withdrawn FlowSpec NLRIs from UPDATE path attributes
-pub fn extract_flowspec_withdrawals(attrs: &[PathAttribute]) -> Vec<super::flowspec::FlowSpecNlri> {
+/// Extract withdrawn IPv4 FlowSpec NLRIs from UPDATE path attributes
+pub fn extract_flowspec_withdrawals(
+    attrs: &[PathAttribute],
+) -> std::result::Result<Vec<FlowSpecNlri>, DekuError> {
     let mut nlris = Vec::new();
-
     for attr in attrs {
         if let PathAttribute::MpUnreachNlri(mp) = attr {
-            if mp.safi == Safi::FlowSpec || mp.safi == Safi::FlowSpecVpn {
-                if let Ok(parsed) = mp.parse_flowspec() {
-                    nlris.extend(parsed);
-                }
+            if mp.is_ipv4_flowspec() {
+                nlris.extend(mp.parse_flowspec()?);
             }
         }
     }
+    Ok(nlris)
+}
 
-    nlris
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(type_code: u8, body: &[u8]) -> Vec<u8> {
+        let mut msg = BGP_MARKER.to_vec();
+        msg.extend_from_slice(&((BGP_HEADER_LEN + body.len()) as u16).to_be_bytes());
+        msg.push(type_code);
+        msg.extend_from_slice(body);
+        msg
+    }
+
+    fn header(length: u16, type_code: u8) -> Vec<u8> {
+        let mut msg = BGP_MARKER.to_vec();
+        msg.extend_from_slice(&length.to_be_bytes());
+        msg.push(type_code);
+        msg
+    }
+
+    const OPEN_BODY: [u8; 10] = [4, 0xFD, 0xEA, 0, 90, 10, 0, 0, 2, 0];
+
+    #[test]
+    fn test_decode_keepalive() {
+        let (msg, used) = decode_message(&frame(4, &[])).unwrap().unwrap();
+        assert!(matches!(msg, Message::Keepalive));
+        assert_eq!(used, BGP_HEADER_LEN);
+    }
+
+    #[test]
+    fn test_decode_needs_more_bytes() {
+        let msg = frame(1, &OPEN_BODY);
+        // Every strict prefix of a valid message is "incomplete", never an error
+        for cut in 0..msg.len() {
+            assert!(decode_message(&msg[..cut]).unwrap().is_none(), "cut {}", cut);
+        }
+        assert!(decode_message(&msg).unwrap().is_some());
+    }
+
+    #[test]
+    fn test_decode_leaves_following_message() {
+        let mut buf = frame(4, &[]);
+        buf.extend(frame(1, &OPEN_BODY));
+        let (_, used) = decode_message(&buf).unwrap().unwrap();
+        let (msg, _) = decode_message(&buf[used..]).unwrap().unwrap();
+        assert!(matches!(msg, Message::Open(open) if open.my_as == 65002));
+    }
+
+    #[test]
+    fn test_decode_bad_marker() {
+        let mut msg = frame(4, &[]);
+        msg[3] = 0;
+        assert!(matches!(
+            decode_message(&msg),
+            Err(SessionError::NotSynchronized)
+        ));
+    }
+
+    #[test]
+    fn test_decode_bad_length() {
+        // Below the header size (used to underflow) and above the 4096 maximum
+        for length in [0, 5, 18, 4097, u16::MAX] {
+            assert!(
+                matches!(decode_message(&header(length, 2)), Err(SessionError::BadLength(l)) if l == length)
+            );
+        }
+        // KEEPALIVE with a body; OPEN / UPDATE / NOTIFICATION below their minimum
+        assert!(matches!(
+            decode_message(&header(20, 4)),
+            Err(SessionError::BadLength(20))
+        ));
+        assert!(matches!(
+            decode_message(&header(28, 1)),
+            Err(SessionError::BadLength(28))
+        ));
+        assert!(matches!(
+            decode_message(&header(22, 2)),
+            Err(SessionError::BadLength(22))
+        ));
+        assert!(matches!(
+            decode_message(&header(20, 3)),
+            Err(SessionError::BadLength(20))
+        ));
+    }
+
+    #[test]
+    fn test_decode_bad_type() {
+        assert!(matches!(
+            decode_message(&header(19, 9)),
+            Err(SessionError::BadType(9))
+        ));
+    }
+
+    #[test]
+    fn test_decode_open_bad_version() {
+        let mut body = OPEN_BODY;
+        body[0] = 3;
+        assert!(matches!(
+            decode_message(&frame(1, &body)),
+            Err(SessionError::BadOpen { subcode: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn test_decode_open_opt_params_mismatch() {
+        // Claims 4 bytes of optional parameters but carries none
+        let mut body = OPEN_BODY;
+        body[9] = 4;
+        assert!(matches!(
+            decode_message(&frame(1, &body)),
+            Err(SessionError::BadOpen { subcode: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn test_decode_update_bad_inner_lengths() {
+        // Withdrawn length and attribute length each larger than the body
+        assert!(matches!(
+            decode_message(&frame(2, &[0x00, 0x10, 0x00, 0x00])),
+            Err(SessionError::BadUpdate(_))
+        ));
+        assert!(matches!(
+            decode_message(&frame(2, &[0x00, 0x00, 0x00, 0x10])),
+            Err(SessionError::BadUpdate(_))
+        ));
+    }
+
+    #[test]
+    fn test_extract_flowspec_ignores_other_families() {
+        use crate::bgp::attributes::parse_path_attributes;
+
+        // FlowSpec VPN (SAFI 134) is not interpreted as plain IPv4 FlowSpec
+        let attrs =
+            parse_path_attributes(&[0x80, 0x0E, 0x09, 0x00, 0x01, 0x86, 0x00, 0x00, 0x03, 0x05, 0x81, 0x50])
+                .unwrap();
+        assert!(extract_flowspec(&attrs).unwrap().is_empty());
+
+        let attrs =
+            parse_path_attributes(&[0x80, 0x0E, 0x09, 0x00, 0x01, 0x85, 0x00, 0x00, 0x03, 0x05, 0x81, 0x50])
+                .unwrap();
+        assert_eq!(extract_flowspec(&attrs).unwrap().len(), 1);
+    }
 }

@@ -72,172 +72,176 @@ pub enum PathAttribute {
     Unknown { type_code: u8, data: Vec<u8> },
 }
 
+fn malformed(msg: impl Into<String>) -> DekuError {
+    DekuError::Parse(msg.into().into())
+}
+
+/// Address family of an MP attribute; `None` when it is one we do not model
+type Family = Option<(Afi, Safi)>;
+
+/// Split the leading AFI/SAFI off an MP_REACH/MP_UNREACH value.
+fn split_family(data: &[u8]) -> Result<(Family, &[u8]), DekuError> {
+    if data.len() < 3 {
+        return Err(malformed("MP NLRI attribute: truncated AFI/SAFI"));
+    }
+    let afi = Afi::from_u16(u16::from_be_bytes([data[0], data[1]]));
+    let safi = Safi::from_u8(data[2]);
+    Ok((afi.zip(safi), &data[3..]))
+}
+
 impl MpReachNlri {
     pub fn from_bytes(data: &[u8]) -> Result<Self, DekuError> {
-        let mut cursor = std::io::Cursor::new(data);
-        let mut reader = deku::reader::Reader::new(&mut cursor);
+        let (family, rest) = split_family(data)?;
+        let (afi, safi) = family.ok_or_else(|| malformed("MP_REACH_NLRI: unknown AFI/SAFI"))?;
 
-        let afi = Afi::from_reader_with_ctx(&mut reader, ())?;
-        let safi = Safi::from_reader_with_ctx(&mut reader, ())?;
-        let nh_len = u8::from_reader_with_ctx(&mut reader, ())?;
+        let (&nh_len, rest) = rest
+            .split_first()
+            .ok_or_else(|| malformed("MP_REACH_NLRI: missing next hop length"))?;
+        let nh_len = nh_len as usize;
 
-        let mut next_hop = vec![0u8; nh_len as usize];
-        for byte in &mut next_hop {
-            *byte = u8::from_reader_with_ctx(&mut reader, ())?;
+        // Next hop is followed by one reserved byte, then the NLRI
+        if rest.len() < nh_len + 1 {
+            return Err(malformed("MP_REACH_NLRI: truncated next hop"));
         }
-
-        // Reserved byte
-        let _ = u8::from_reader_with_ctx(&mut reader, ())?;
-
-        // Rest is NLRI
-        let pos = reader.bits_read / 8;
-        let nlri = data[pos..].to_vec();
 
         Ok(Self {
             afi,
             safi,
-            next_hop,
-            nlri,
+            next_hop: rest[..nh_len].to_vec(),
+            nlri: rest[nh_len + 1..].to_vec(),
         })
     }
 
-    /// Parse FlowSpec NLRI if this is a FlowSpec attribute
+    /// True for the only family whose NLRI we can interpret
+    pub fn is_ipv4_flowspec(&self) -> bool {
+        self.afi == Afi::Ipv4 && self.safi == Safi::FlowSpec
+    }
+
+    /// Parse FlowSpec NLRI if this is an IPv4 FlowSpec attribute
     pub fn parse_flowspec(&self) -> Result<Vec<FlowSpecNlri>, DekuError> {
-        if self.safi != Safi::FlowSpec && self.safi != Safi::FlowSpecVpn {
-            return Err(DekuError::Parse("not a FlowSpec NLRI".into()));
+        if !self.is_ipv4_flowspec() {
+            return Err(malformed("not an IPv4 FlowSpec NLRI"));
         }
-
-        let mut nlris = Vec::new();
-        let mut offset = 0;
-
-        while offset < self.nlri.len() {
-            let nlri = FlowSpecNlri::from_bytes(&self.nlri[offset..])?;
-            // Calculate consumed bytes
-            let len = if self.nlri[offset] >= 0xf0 {
-                let l =
-                    (((self.nlri[offset] & 0x0f) as usize) << 8) | (self.nlri[offset + 1] as usize);
-                l + 2
-            } else {
-                self.nlri[offset] as usize + 1
-            };
-            offset += len;
-            nlris.push(nlri);
-        }
-
-        Ok(nlris)
+        FlowSpecNlri::parse_list(&self.nlri)
     }
 }
 
 impl MpUnreachNlri {
     pub fn from_bytes(data: &[u8]) -> Result<Self, DekuError> {
-        let mut cursor = std::io::Cursor::new(data);
-        let mut reader = deku::reader::Reader::new(&mut cursor);
-
-        let afi = Afi::from_reader_with_ctx(&mut reader, ())?;
-        let safi = Safi::from_reader_with_ctx(&mut reader, ())?;
-
-        let pos = reader.bits_read / 8;
-        let withdrawn = data[pos..].to_vec();
+        let (family, rest) = split_family(data)?;
+        let (afi, safi) = family.ok_or_else(|| malformed("MP_UNREACH_NLRI: unknown AFI/SAFI"))?;
 
         Ok(Self {
             afi,
             safi,
-            withdrawn,
+            withdrawn: rest.to_vec(),
         })
+    }
+
+    /// True for the only family whose NLRI we can interpret
+    pub fn is_ipv4_flowspec(&self) -> bool {
+        self.afi == Afi::Ipv4 && self.safi == Safi::FlowSpec
     }
 
     /// Parse FlowSpec withdrawn NLRI
     pub fn parse_flowspec(&self) -> Result<Vec<FlowSpecNlri>, DekuError> {
-        if self.safi != Safi::FlowSpec && self.safi != Safi::FlowSpecVpn {
-            return Err(DekuError::Parse("not a FlowSpec NLRI".into()));
+        if !self.is_ipv4_flowspec() {
+            return Err(malformed("not an IPv4 FlowSpec NLRI"));
         }
-
-        let mut nlris = Vec::new();
-        let mut offset = 0;
-
-        while offset < self.withdrawn.len() {
-            let nlri = FlowSpecNlri::from_bytes(&self.withdrawn[offset..])?;
-            let len = if self.withdrawn[offset] >= 0xf0 {
-                let l = (((self.withdrawn[offset] & 0x0f) as usize) << 8)
-                    | (self.withdrawn[offset + 1] as usize);
-                l + 2
-            } else {
-                self.withdrawn[offset] as usize + 1
-            };
-            offset += len;
-            nlris.push(nlri);
-        }
-
-        Ok(nlris)
+        FlowSpecNlri::parse_list(&self.withdrawn)
     }
+}
+
+/// Read a fixed-size attribute value, rejecting any other length
+fn fixed<const N: usize>(name: &str, value: &[u8]) -> Result<[u8; N], DekuError> {
+    value
+        .try_into()
+        .map_err(|_| malformed(format!("{}: length {} (expected {})", name, value.len(), N)))
 }
 
 /// Parse path attributes from raw bytes
 pub fn parse_path_attributes(data: &[u8]) -> Result<Vec<PathAttribute>, DekuError> {
     let mut attrs = Vec::new();
-    let mut offset = 0;
+    let mut rest = data;
 
-    while offset < data.len() {
-        let mut cursor = std::io::Cursor::new(&data[offset..]);
-        let mut reader = deku::reader::Reader::new(&mut cursor);
+    while !rest.is_empty() {
+        if rest.len() < 3 {
+            return Err(malformed("path attribute: truncated header"));
+        }
+        let extended_length = rest[0] & 0x10 != 0;
+        let type_code = rest[1];
 
-        let flags = AttrFlags::from_reader_with_ctx(&mut reader, ())?;
-        let type_code = u8::from_reader_with_ctx(&mut reader, ())?;
-
-        let length = if flags.extended_length {
-            u16::from_reader_with_ctx(&mut reader, deku::ctx::Endian::Big)? as usize
+        let (length, header_len) = if extended_length {
+            if rest.len() < 4 {
+                return Err(malformed("path attribute: truncated extended length"));
+            }
+            (u16::from_be_bytes([rest[2], rest[3]]) as usize, 4)
         } else {
-            u8::from_reader_with_ctx(&mut reader, ())? as usize
+            (rest[2] as usize, 3)
         };
 
-        let header_len = if flags.extended_length { 4 } else { 3 };
-        let value_start = offset + header_len;
-        let value = &data[value_start..value_start + length];
+        let value = rest.get(header_len..header_len + length).ok_or_else(|| {
+            malformed(format!(
+                "path attribute {}: length {} exceeds remaining {} bytes",
+                type_code,
+                length,
+                rest.len() - header_len
+            ))
+        })?;
+
+        let unknown = || PathAttribute::Unknown {
+            type_code,
+            data: value.to_vec(),
+        };
 
         let attr = match AttrTypeCode::from_u8(type_code) {
-            Some(AttrTypeCode::Origin) => PathAttribute::Origin(value[0]),
+            Some(AttrTypeCode::Origin) => PathAttribute::Origin(fixed::<1>("ORIGIN", value)?[0]),
             Some(AttrTypeCode::AsPath) => PathAttribute::AsPath(value.to_vec()),
             Some(AttrTypeCode::NextHop) => {
-                let ip = u32::from_be_bytes([value[0], value[1], value[2], value[3]]);
-                PathAttribute::NextHop(ip)
+                PathAttribute::NextHop(u32::from_be_bytes(fixed("NEXT_HOP", value)?))
             }
-            Some(AttrTypeCode::Med) => {
-                let med = u32::from_be_bytes([value[0], value[1], value[2], value[3]]);
-                PathAttribute::Med(med)
-            }
+            Some(AttrTypeCode::Med) => PathAttribute::Med(u32::from_be_bytes(fixed("MED", value)?)),
             Some(AttrTypeCode::LocalPref) => {
-                let lp = u32::from_be_bytes([value[0], value[1], value[2], value[3]]);
-                PathAttribute::LocalPref(lp)
+                PathAttribute::LocalPref(u32::from_be_bytes(fixed("LOCAL_PREF", value)?))
             }
-            Some(AttrTypeCode::AtomicAggregate) => PathAttribute::AtomicAggregate,
+            Some(AttrTypeCode::AtomicAggregate) => {
+                fixed::<0>("ATOMIC_AGGREGATE", value)?;
+                PathAttribute::AtomicAggregate
+            }
             Some(AttrTypeCode::Communities) => {
-                let mut comms = Vec::new();
-                for chunk in value.chunks(4) {
-                    if chunk.len() == 4 {
-                        comms.push(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-                    }
+                if value.len() % 4 != 0 {
+                    return Err(malformed("COMMUNITIES: length not a multiple of 4"));
                 }
-                PathAttribute::Communities(comms)
+                PathAttribute::Communities(
+                    value
+                        .chunks_exact(4)
+                        .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect(),
+                )
             }
-            Some(AttrTypeCode::MpReachNlri) => {
-                PathAttribute::MpReachNlri(MpReachNlri::from_bytes(value)?)
-            }
-            Some(AttrTypeCode::MpUnreachNlri) => {
-                PathAttribute::MpUnreachNlri(MpUnreachNlri::from_bytes(value)?)
-            }
+            // A family we do not model is carried opaquely rather than
+            // failing the whole UPDATE
+            Some(AttrTypeCode::MpReachNlri) => match split_family(value)?.0 {
+                Some(_) => PathAttribute::MpReachNlri(MpReachNlri::from_bytes(value)?),
+                None => unknown(),
+            },
+            Some(AttrTypeCode::MpUnreachNlri) => match split_family(value)?.0 {
+                Some(_) => PathAttribute::MpUnreachNlri(MpUnreachNlri::from_bytes(value)?),
+                None => unknown(),
+            },
             Some(AttrTypeCode::ExtendedCommunities) => {
+                if value.len() % 8 != 0 {
+                    return Err(malformed("EXTENDED_COMMUNITIES: length not a multiple of 8"));
+                }
                 PathAttribute::ExtendedCommunities(value.to_vec())
             }
             Some(AttrTypeCode::Aggregator) | Some(AttrTypeCode::LargeCommunities) | None => {
-                PathAttribute::Unknown {
-                    type_code,
-                    data: value.to_vec(),
-                }
+                unknown()
             }
         };
 
         attrs.push(attr);
-        offset = value_start + length;
+        rest = &rest[header_len + length..];
     }
 
     Ok(attrs)
@@ -294,6 +298,52 @@ mod tests {
 
         let flowspecs = mp.parse_flowspec().unwrap();
         assert_eq!(flowspecs.len(), 1);
+    }
+
+    #[test]
+    fn test_malformed_attributes_do_not_panic() {
+        // Truncated headers
+        assert!(parse_path_attributes(&[0x40]).is_err());
+        assert!(parse_path_attributes(&[0x40, 0x01]).is_err());
+        assert!(parse_path_attributes(&[0x90, 0x0E, 0x00]).is_err());
+        // Declared length runs past the end
+        assert!(parse_path_attributes(&[0x40, 0x01, 0x05, 0x00]).is_err());
+        assert!(parse_path_attributes(&[0x90, 0x0E, 0xFF, 0xFF, 0x00]).is_err());
+        // Wrong fixed lengths: empty ORIGIN, short NEXT_HOP / MED / LOCAL_PREF
+        assert!(parse_path_attributes(&[0x40, 0x01, 0x00]).is_err());
+        assert!(parse_path_attributes(&[0x40, 0x03, 0x02, 0x0A, 0x00]).is_err());
+        assert!(parse_path_attributes(&[0x80, 0x04, 0x01, 0x00]).is_err());
+        assert!(parse_path_attributes(&[0x40, 0x05, 0x03, 0x00, 0x00, 0x64]).is_err());
+        // Communities with a partial entry
+        assert!(parse_path_attributes(&[0xC0, 0x08, 0x03, 0x00, 0x00, 0x01]).is_err());
+        assert!(parse_path_attributes(&[0xC0, 0x10, 0x04, 0x80, 0x06, 0x00, 0x00]).is_err());
+        // MP attributes too short for AFI/SAFI or next hop
+        assert!(parse_path_attributes(&[0x80, 0x0E, 0x02, 0x00, 0x01]).is_err());
+        assert!(parse_path_attributes(&[0x80, 0x0E, 0x04, 0x00, 0x01, 0x85, 0x04]).is_err());
+        assert!(parse_path_attributes(&[0x80, 0x0F, 0x01, 0x00]).is_err());
+    }
+
+    #[test]
+    fn test_unknown_family_is_carried_opaquely() {
+        // MP_REACH_NLRI for L2VPN/EVPN (AFI 25, SAFI 70) must not fail the UPDATE
+        let data = [0x80, 0x0E, 0x05, 0x00, 0x19, 0x46, 0x00, 0x00];
+        let attrs = parse_path_attributes(&data).unwrap();
+        assert!(matches!(
+            attrs[0],
+            PathAttribute::Unknown { type_code: 14, .. }
+        ));
+    }
+
+    #[test]
+    fn test_flowspec_vpn_and_ipv6_not_parsed_as_ipv4() {
+        let vpn = MpReachNlri::from_bytes(&[0x00, 0x01, 0x86, 0x00, 0x00, 0x03, 0x05, 0x81, 0x50])
+            .unwrap();
+        assert!(!vpn.is_ipv4_flowspec());
+        assert!(vpn.parse_flowspec().is_err());
+
+        let v6 = MpUnreachNlri::from_bytes(&[0x00, 0x02, 0x85, 0x03, 0x05, 0x81, 0x50]).unwrap();
+        assert!(!v6.is_ipv4_flowspec());
+        assert!(v6.parse_flowspec().is_err());
     }
 
     #[test]

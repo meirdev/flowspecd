@@ -254,47 +254,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// Handle received UPDATE message
 fn handle_update(update: &Update, nft: &mut Nftables, dry_run: bool) {
     println!("Received UPDATE");
-    match update.parse_attributes() {
-        Ok(attrs) => {
-            // Handle announcements
-            let flowspecs = extract_flowspec(&attrs);
-            let action = extract_action(&attrs);
+    let parsed = update.parse_attributes().and_then(|attrs| {
+        let announced = extract_flowspec(&attrs)?;
+        let withdrawn = extract_flowspec_withdrawals(&attrs)?;
+        Ok((attrs, announced, withdrawn))
+    });
 
-            for fs in &flowspecs {
-                println!("  FlowSpec ADD: {:?}", fs.components);
-                println!("  Action: {:?}", action);
+    // The FSM validates UPDATEs before handing them over, so this is a
+    // safety net: never act on a partially understood message.
+    let (attrs, flowspecs, withdrawals) = match parsed {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("  Ignoring UPDATE, parse error: {}", e);
+            return;
+        }
+    };
 
-                let rule = Rule::new(fs, action.clone());
+    // Handle announcements
+    let action = extract_action(&attrs);
 
-                if dry_run {
-                    println!("  [dry-run] {}", nft.command_for_rule(&rule));
-                } else {
-                    match nft.apply(&rule) {
-                        Ok(()) => println!("  Applied to nftables"),
-                        Err(e) => eprintln!("  Failed to apply: {}", e),
-                    }
-                }
-            }
+    for fs in &flowspecs {
+        println!("  FlowSpec ADD: {:?}", fs.components);
+        println!("  Action: {:?}", action);
 
-            // Handle withdrawals
-            let withdrawals = extract_flowspec_withdrawals(&attrs);
+        let rule = Rule::new(fs, action.clone());
 
-            for fs in &withdrawals {
-                println!("  FlowSpec WITHDRAW: {:?}", fs.components);
-
-                let rule = Rule::new(fs, Action::Drop);
-
-                if dry_run {
-                    println!("  [dry-run] {}", nft.command_for_remove(&rule));
-                } else {
-                    match nft.remove(&rule) {
-                        Ok(()) => println!("  Removed from nftables"),
-                        Err(e) => eprintln!("  Failed to remove: {}", e),
-                    }
-                }
+        if dry_run {
+            println!("  [dry-run] {}", nft.command_for_rule(&rule));
+        } else {
+            match nft.apply(&rule) {
+                Ok(()) => println!("  Applied to nftables"),
+                Err(e) => eprintln!("  Failed to apply: {}", e),
             }
         }
-        Err(e) => println!("  parse error: {:?}", e),
+    }
+
+    // Handle withdrawals
+    for fs in &withdrawals {
+        println!("  FlowSpec WITHDRAW: {:?}", fs.components);
+
+        let rule = Rule::new(fs, Action::Drop);
+
+        if dry_run {
+            println!("  [dry-run] {}", nft.command_for_remove(&rule));
+        } else {
+            match nft.remove(&rule) {
+                Ok(()) => println!("  Removed from nftables"),
+                Err(e) => eprintln!("  Failed to remove: {}", e),
+            }
+        }
     }
 }
 
