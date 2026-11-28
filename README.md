@@ -133,7 +133,38 @@ tcp-flags [ syn rst ]        # SYN or RST set
 fragment [ first-fragment is-fragment ]   # any fragment
 ```
 
-Actions: `discard`, `accept`, `rate-limit <bytes/s>`, `mark <dscp>`, `redirect <asn>:<value>`. Without `then`, a rule is announced as `discard`.
+After `then` come one or more actions:
+
+| Action | Effect |
+|---|---|
+| `discard` | drop matching traffic |
+| `accept` | accept it and stop evaluating further rules |
+| `continue` | go on to the rules that follow (sets the T bit) |
+| `rate-limit <bytes/s>` | drop what exceeds the rate |
+| `mark <dscp>` | rewrite the DSCP field |
+| `redirect <asn>:<value>` | route-target redirect (sent to the peer; not enforced by this daemon) |
+
+```bash
+then discard
+then rate-limit 8000 mark 10
+then mark 46 continue
+```
+
+Without `then`, a rule is announced as `discard`.
+
+### Rules that do not stop evaluation
+
+Rules are evaluated most specific first, and normally the first one that matches a packet decides. A rule received with the T bit of the traffic-action community set (RFC 8955 Section 7.3; `continue` here, `action terminal` in GoBGP and ExaBGP) is different: after it has been applied, evaluation goes on with the rules that follow, and their actions apply as well.
+
+```bash
+# Mark traffic to one host, and still subject it to the broader rule below
+announce flowspec destination 10.2.0.2/32 then mark 46 continue
+announce flowspec destination 10.2.0.0/24 protocol =icmp then discard
+```
+
+- A rule that drops the packet (`discard`, or a rate limit that is exceeded) ends evaluation whether or not it has the T bit.
+- If no later rule matches, the packet is accepted.
+- Each rule applied counts the packet in its own counters.
 
 A rule is IPv6 if it has an IPv6 prefix or `flow-label`; otherwise it is IPv4:
 
@@ -181,9 +212,9 @@ What is implemented follows the RFCs listed at the top; received UPDATEs are val
 **FlowSpec (RFC 8955, RFC 8956)**
 
 - **Validation procedure (Section 6).** Rules are not checked against unicast routing, because the daemon carries no unicast routes. The only origin check is that an eBGP peer's AS is the left-most in AS_PATH. Peer with a router or controller you trust.
-- **Traffic-action bits (Section 7.3).** Evaluation always stops at the first matching rule; the T bit ("continue with the following rules") is not honoured, and the S bit (sampling) is ignored.
+- **Sampling (Section 7.3).** The S bit of the traffic-action community is ignored. The T bit is implemented; see "Rules that do not stop evaluation".
 - **Redirect actions** (rt-redirect, including the IPv6 form) cannot be enforced. A rule carrying one is not installed, even if it has other actions.
-- **Conflicting actions (Section 7.7).** A byte rate and a packet rate on the same rule are refused unless one of them is zero or infinite. If an action is given twice, the first one counts.
+- **Conflicting actions (Section 7.7).** A byte rate and a packet rate on the same rule are refused unless one of them is zero or infinite. If an action is given twice on one rule, the first one counts. If several rules apply to a packet (the T bit) and more than one sets the DSCP, the last one applied wins.
 - **FlowSpec VPN** (SAFI 134) is not supported.
 - **Packet logging** of filtered traffic (Section 9) is not provided; there are per-rule counters.
 

@@ -27,6 +27,8 @@ const DROP_COUNTER_SUFFIX: &str = "_d";
 /// A rate-limited rule also owns the limiter `<rule id>_l`. As a named
 /// object its token bucket carries over when the ruleset is replaced.
 const LIMIT_SUFFIX: &str = "_l";
+/// Chain holding the alternatives of a rule that must act once per packet
+const ALTERNATIVES_SUFFIX: &str = "_alt";
 
 /// nft's `tcp flags` covers the low 8 flag bits (FIN..CWR)
 const NFT_TCP_FLAGS_BITS: u16 = 0x00FF;
@@ -255,6 +257,7 @@ fn transaction(table: &str, body: &str, objects: &Objects, previous: Option<&Obj
         Some(previous) => {
             // Removes the rules of every chain; chains and counters stay
             script += &format!("flush table inet {}\n", table);
+            // The table was flushed, so no rule refers to these any more
             for chain in previous.chains.difference(&objects.chains) {
                 script += &format!("delete chain inet {} {}\n", table, chain);
             }
@@ -301,6 +304,57 @@ fn render_ruleset(table: &str, rules: &[Rule]) -> Result<(String, Objects), NftE
             Verdict::LimitPackets(rate) => Some(format!("{}/second", rate)),
             Verdict::Accept | Verdict::Drop => None,
         };
+
+        // A rule with the T bit set does not end evaluation: unless it
+        // drops the packet, the rules after it are tried as well (RFC 8955
+        // Section 7.3). Dropping is final either way.
+        if rule.action.continues && rule.action.verdict != Verdict::Drop {
+            let matched = counter(MATCH_COUNTER_SUFFIX);
+            // No verdict at the end, so nft carries on with the next rule
+            let mut statements = format!("{} {}", matched, mark);
+            if let Some(rate) = limit {
+                let dropped = counter(DROP_COUNTER_SUFFIX);
+                let limit = format!("{}{}", id, LIMIT_SUFFIX);
+                script.push_str(&format!(
+                    "add limit inet {} {} {{ rate over {} }}\n",
+                    table, limit, rate
+                ));
+                statements.push_str(&format!("limit name \"{}\" {} drop", limit, dropped));
+                objects.limits.insert(limit, rate);
+            }
+            let statements = statements.trim_end();
+
+            if let [matches] = alternatives.as_slice() {
+                script.push_str(&format!(
+                    "add rule inet {} {} {} {} comment \"{}\"\n",
+                    table, CHAIN_NAME, matches, statements, id
+                ));
+            } else {
+                // A packet can satisfy several alternatives, but the rule
+                // must act on it once. The alternatives go in a chain of
+                // their own, each handing over to the action chain with
+                // `goto`: the first that matches runs the actions, and
+                // since `goto` does not return to the alternatives,
+                // evaluation resumes after the `jump` in the main chain.
+                let alternatives_chain = format!("{}{}", id, ALTERNATIVES_SUFFIX);
+                script.push_str(&format!("add chain inet {} {}\n", table, id));
+                script.push_str(&format!("add rule inet {} {} {}\n", table, id, statements));
+                script.push_str(&format!("add chain inet {} {}\n", table, alternatives_chain));
+                for matches in &alternatives {
+                    script.push_str(&format!(
+                        "add rule inet {} {} {} goto {}\n",
+                        table, alternatives_chain, matches, id
+                    ));
+                }
+                script.push_str(&format!(
+                    "add rule inet {} {} jump {} comment \"{}\"\n",
+                    table, CHAIN_NAME, alternatives_chain, id
+                ));
+                objects.chains.insert(id.clone());
+                objects.chains.insert(alternatives_chain);
+            }
+            continue;
+        }
 
         let action = match (rule.action.verdict, limit) {
             (Verdict::Drop, _) => format!("{} drop", counter(DROP_COUNTER_SUFFIX)),
@@ -881,6 +935,66 @@ mod tests {
             ]
         );
         assert_eq!(objects.chains.len(), 1);
+    }
+
+    #[test]
+    fn test_ruleset_non_terminal_rules() {
+        const CONTINUE: [u8; 8] = [0x80, 0x07, 0, 0, 0, 0, 0, 0x01];
+        let with = |extra: &[u8]| [extra, &CONTINUE].concat();
+
+        let (script, objects) = ruleset(&[
+            // Count and carry on
+            rule(Afi::Ipv4, &[0x05, 0x81, 0x50], &CONTINUE),
+            // Mark and carry on
+            rule(Afi::Ipv4, &[0x05, 0x81, 0x51], &with(&MARK_46)),
+            // Drop what is over the rate, mark the rest and carry on
+            rule(Afi::Ipv4, &[0x05, 0x81, 0x52], &with(&[&rate_bytes(1000.0)[..], &MARK_46].concat())),
+            // Dropping is final whatever the T bit says
+            rule(Afi::Ipv4, &[0x05, 0x81, 0x53], &with(&DISCARD)),
+        ]);
+        let port = |n: u8| format!("add rule inet t filter meta nfproto ipv4 meta l4proto {{ 6, 17 }} th dport {}", n);
+        assert_eq!(
+            script,
+            [
+                "add counter inet t A_m".to_string(),
+                // No verdict: evaluation continues with the next rule
+                format!("{} counter name \"A_m\" comment \"A\"", port(80)),
+                "add counter inet t B_m".to_string(),
+                format!("{} counter name \"B_m\" ip dscp set 46 comment \"B\"", port(81)),
+                "add counter inet t C_m".to_string(),
+                "add counter inet t C_d".to_string(),
+                "add limit inet t C_l { rate over 1000 bytes/second }".to_string(),
+                format!(
+                    "{} counter name \"C_m\" ip dscp set 46 limit name \"C_l\" counter name \"C_d\" drop comment \"C\"",
+                    port(82)
+                ),
+                "add counter inet t D_d".to_string(),
+                format!("{} counter name \"D_d\" drop comment \"D\"", port(83)),
+            ]
+        );
+        assert!(objects.chains.is_empty());
+    }
+
+    #[test]
+    fn test_ruleset_non_terminal_rule_with_alternatives_acts_once() {
+        const CONTINUE: [u8; 8] = [0x80, 0x07, 0, 0, 0, 0, 0, 0x01];
+        // port =53 is source or destination: a packet with both would
+        // otherwise be counted and marked twice
+        let communities = [&MARK_46[..], &CONTINUE].concat();
+        let (script, objects) = ruleset(&[rule(Afi::Ipv4, &[0x04, 0x81, 0x35], &communities)]);
+        assert_eq!(
+            script,
+            [
+                "add counter inet t A_m",
+                "add chain inet t A",
+                "add rule inet t A counter name \"A_m\" ip dscp set 46",
+                "add chain inet t A_alt",
+                "add rule inet t A_alt meta nfproto ipv4 meta l4proto { 6, 17 } th dport 53 goto A",
+                "add rule inet t A_alt meta nfproto ipv4 meta l4proto { 6, 17 } th sport 53 goto A",
+                "add rule inet t filter jump A_alt comment \"A\"",
+            ]
+        );
+        assert_eq!(objects.chains.len(), 2);
     }
 
     #[test]

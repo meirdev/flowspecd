@@ -7,6 +7,9 @@
 //! shutdown
 //! ```
 //!
+//! After `then` come one or more actions: `discard`, `accept`, `continue`,
+//! `rate-limit <bytes/s>`, `mark <dscp>`, `redirect <asn>:<value>`.
+//!
 //! `refresh` asks the peer to send its FlowSpec routes again.
 //!
 //! Numeric fields (`protocol`, `port`, `destination-port`, `source-port`,
@@ -70,7 +73,9 @@ pub enum Operation {
 pub struct Command {
     pub operation: Operation,
     pub flowspec: FlowSpecNlri,
-    pub action: Option<TrafficAction>,
+    /// Traffic actions after `then`, in the order given; empty if there
+    /// was no `then`
+    pub actions: Vec<TrafficAction>,
 }
 
 /// Parse error
@@ -238,16 +243,16 @@ pub fn parse_command(line: &str) -> Result<Command, ParseError> {
     }
 
     let (flowspec, rest) = parse_match(&tokens[2..])?;
-    let action = match rest {
-        [] => None,
+    let actions = match rest {
+        [] => Vec::new(),
         [_then] => return Err(ParseError::MissingValue("then".to_string())),
-        [_then, action @ ..] => Some(parse_action(action)?),
+        [_then, actions @ ..] => parse_actions(actions)?,
     };
 
     Ok(Command {
         operation,
         flowspec,
-        action,
+        actions,
     })
 }
 
@@ -622,78 +627,102 @@ fn parse_prefix(s: &str) -> Result<Prefix, ParseError> {
     })
 }
 
-/// Parse action (e.g., "discard", "rate-limit 1000000", "mark 46")
-fn parse_action(tokens: &[&str]) -> Result<TrafficAction, ParseError> {
-    if tokens.is_empty() {
-        return Err(ParseError::MissingValue("action".to_string()));
+/// Parse the actions after `then`: one or more of
+///
+/// ```text
+/// discard               drop matching traffic (a rate of zero)
+/// accept                accept and stop evaluating further rules
+/// continue              go on to the rules that follow (sets the T bit)
+/// rate-limit <bytes/s>  drop what exceeds the rate
+/// mark <dscp>           rewrite the DSCP field
+/// redirect <asn>:<n>    route-target redirect
+/// ```
+///
+/// for example `then mark 46 continue` or `then rate-limit 8000 mark 10`.
+fn parse_actions(mut tokens: &[&str]) -> Result<Vec<TrafficAction>, ParseError> {
+    let mut actions = Vec::new();
+    let mut traffic_action: Option<&str> = None;
+
+    while let Some((&keyword, rest)) = tokens.split_first() {
+        // The value of keywords that take one
+        let value = || {
+            rest.first()
+                .copied()
+                .ok_or_else(|| ParseError::MissingValue(keyword.to_string()))
+        };
+        let mut used = 1;
+
+        match keyword {
+            "discard" | "drop" => actions.push(TrafficAction::RateBytes {
+                as_number: 0,
+                rate: 0.0,
+            }),
+            // Both are the traffic-action community, differing in the T
+            // bit: clear stops evaluation at this rule, set lets the rules
+            // that follow apply too (RFC 8955 Section 7.3)
+            "accept" | "continue" => {
+                if let Some(earlier) = traffic_action.replace(keyword) {
+                    return Err(ParseError::InvalidAction(format!(
+                        "{} and {} cannot be combined",
+                        earlier, keyword
+                    )));
+                }
+                actions.push(TrafficAction::Action {
+                    _reserved: 0,
+                    sample: false,
+                    non_terminal: keyword == "continue",
+                });
+            }
+            "rate-limit" => {
+                let text = value()?;
+                let rate: f32 = text
+                    .parse()
+                    .map_err(|_| ParseError::InvalidNumber(text.to_string()))?;
+                // "On encoding, the traffic-rate MUST NOT be negative"
+                // (RFC 8955 Section 7.1); NaN and infinity are not rates
+                if !rate.is_finite() || rate < 0.0 {
+                    return Err(ParseError::OutOfRange(format!("rate-limit {}", text)));
+                }
+                actions.push(TrafficAction::RateBytes { as_number: 0, rate });
+                used = 2;
+            }
+            "mark" => {
+                let text = value()?;
+                let dscp: u8 = text
+                    .parse()
+                    .map_err(|_| ParseError::InvalidNumber(text.to_string()))?;
+                if dscp > 63 {
+                    return Err(ParseError::InvalidAction(format!(
+                        "DSCP must be 0-63, got {}",
+                        dscp
+                    )));
+                }
+                actions.push(TrafficAction::TrafficMarking { _reserved: 0, dscp });
+                used = 2;
+            }
+            "redirect" => {
+                let text = value()?;
+                let (asn, number) = text.split_once(':').ok_or_else(|| {
+                    ParseError::InvalidAction(format!(
+                        "redirect format should be 'asn:value', got {}",
+                        text
+                    ))
+                })?;
+                let as_number: u16 = asn
+                    .parse()
+                    .map_err(|_| ParseError::InvalidNumber(asn.to_string()))?;
+                let value: u32 = number
+                    .parse()
+                    .map_err(|_| ParseError::InvalidNumber(number.to_string()))?;
+                actions.push(TrafficAction::RedirectAs2 { as_number, value });
+                used = 2;
+            }
+            other => return Err(ParseError::InvalidAction(other.to_string())),
+        }
+        tokens = &tokens[used..];
     }
 
-    match tokens[0].to_lowercase().as_str() {
-        "discard" | "drop" => Ok(TrafficAction::RateBytes {
-            as_number: 0,
-            rate: 0.0,
-        }),
-        // Accept and stop: a traffic-action with the T bit clear. (With the
-        // bit set, a compliant receiver goes on to evaluate later rules.)
-        "accept" => Ok(TrafficAction::Action {
-            _reserved: 0,
-            sample: false,
-            non_terminal: false,
-        }),
-        "rate-limit" => {
-            if tokens.len() < 2 {
-                return Err(ParseError::MissingValue("rate-limit".to_string()));
-            }
-            let rate: f32 = tokens[1]
-                .parse()
-                .map_err(|_| ParseError::InvalidNumber(tokens[1].to_string()))?;
-            // "On encoding, the traffic-rate MUST NOT be negative"
-            // (RFC 8955 Section 7.1); NaN and infinity are not rates
-            if !rate.is_finite() || rate < 0.0 {
-                return Err(ParseError::OutOfRange(format!("rate-limit {}", tokens[1])));
-            }
-            Ok(TrafficAction::RateBytes { as_number: 0, rate })
-        }
-        "mark" => {
-            if tokens.len() < 2 {
-                return Err(ParseError::MissingValue("mark".to_string()));
-            }
-            let dscp: u8 = tokens[1]
-                .parse()
-                .map_err(|_| ParseError::InvalidNumber(tokens[1].to_string()))?;
-            if dscp > 63 {
-                return Err(ParseError::InvalidAction(format!(
-                    "DSCP must be 0-63, got {}",
-                    dscp
-                )));
-            }
-            Ok(TrafficAction::TrafficMarking {
-                _reserved: 0,
-                dscp,
-            })
-        }
-        "redirect" => {
-            if tokens.len() < 2 {
-                return Err(ParseError::MissingValue("redirect".to_string()));
-            }
-            // Parse "asn:value" format
-            let parts: Vec<&str> = tokens[1].split(':').collect();
-            if parts.len() != 2 {
-                return Err(ParseError::InvalidAction(format!(
-                    "redirect format should be 'asn:value', got {}",
-                    tokens[1]
-                )));
-            }
-            let as_number: u16 = parts[0]
-                .parse()
-                .map_err(|_| ParseError::InvalidNumber(parts[0].to_string()))?;
-            let value: u32 = parts[1]
-                .parse()
-                .map_err(|_| ParseError::InvalidNumber(parts[1].to_string()))?;
-            Ok(TrafficAction::RedirectAs2 { as_number, value })
-        }
-        other => Err(ParseError::InvalidAction(other.to_string())),
-    }
+    Ok(actions)
 }
 
 /// Join alternatives the way the parser reads them: bare if there is
@@ -890,8 +919,8 @@ mod tests {
             [(false, false, true, false, 80)]
         );
         assert!(matches!(
-            cmd.action,
-            Some(TrafficAction::RateBytes { rate, .. }) if rate == 0.0
+            cmd.actions.first(),
+            Some(TrafficAction::RateBytes { rate, .. }) if *rate == 0.0
         ));
     }
 
@@ -900,7 +929,7 @@ mod tests {
         let cmd = parse_command("withdraw flowspec source 192.168.1.0/24 protocol =tcp").unwrap();
         assert_eq!(cmd.operation, Operation::Withdraw);
         assert_eq!(cmd.flowspec.components.len(), 2);
-        assert!(cmd.action.is_none());
+        assert!(cmd.actions.is_empty());
     }
 
     #[test]
@@ -1002,7 +1031,7 @@ mod tests {
         // Used to fail with "invalid tcp flags: then"
         let cmd = parse_command("announce flowspec tcp-flags syn then discard").unwrap();
         assert_eq!(bitmask(&cmd.flowspec.components[0]), [(false, false, false, 0x02)]);
-        assert!(cmd.action.is_some());
+        assert_eq!(cmd.actions.len(), 1);
 
         let n = nlri("tcp-flags syn destination-port =80");
         assert_eq!(n.components.len(), 2);
@@ -1078,8 +1107,8 @@ mod tests {
         let action = |text: &str| {
             parse_command(&format!("announce flowspec protocol =tcp then {}", text))
                 .unwrap()
-                .action
-                .unwrap()
+                .actions
+                .remove(0)
         };
         assert!(matches!(action("rate-limit 1000000"), TrafficAction::RateBytes { rate, .. } if rate == 1000000.0));
         assert!(matches!(action("mark 46"), TrafficAction::TrafficMarking { dscp: 46, .. }));
@@ -1088,6 +1117,32 @@ mod tests {
             action("redirect 65001:100"),
             TrafficAction::RedirectAs2 { as_number: 65001, value: 100 }
         ));
+    }
+
+    #[test]
+    fn test_several_actions() {
+        let actions = |text: &str| {
+            parse_command(&format!("announce flowspec protocol =tcp then {}", text)).map(|c| c.actions)
+        };
+
+        // The T bit: set by `continue`, clear for `accept`
+        let marked = actions("mark 46 continue").unwrap();
+        assert_eq!(marked.len(), 2);
+        assert!(matches!(marked[0], TrafficAction::TrafficMarking { dscp: 46, .. }));
+        assert!(matches!(marked[1], TrafficAction::Action { non_terminal: true, .. }));
+        assert!(matches!(
+            actions("continue").unwrap()[..],
+            [TrafficAction::Action { non_terminal: true, .. }]
+        ));
+
+        let limited = actions("rate-limit 8000 mark 10").unwrap();
+        assert!(matches!(limited[0], TrafficAction::RateBytes { rate, .. } if rate == 8000.0));
+        assert!(matches!(limited[1], TrafficAction::TrafficMarking { dscp: 10, .. }));
+
+        // Stopping and continuing contradict each other
+        assert!(matches!(actions("accept continue"), Err(ParseError::InvalidAction(_))));
+        assert!(matches!(actions("mark"), Err(ParseError::MissingValue(_))));
+        assert!(matches!(actions("mark 46 sideways"), Err(ParseError::InvalidAction(_))));
     }
 
     #[test]

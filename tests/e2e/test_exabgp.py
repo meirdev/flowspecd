@@ -118,6 +118,16 @@ class RulesFromPeer(ExaBGPTest):
         self.exabgp.announce("destination 10.0.0.0/24", "rate-limit 1000 packets")
         self.daemon.wait_ruleset([("meta nfproto ipv4 ip daddr 10.0.0.0/24", "limit 1000/second")])
 
+    def test_terminal_action_bit_lets_later_rules_apply(self):
+        self.session()
+        # ExaBGP's "action terminal" sets the T bit: go on evaluating
+        self.exabgp.announce("destination 10.2.0.2/32", "mark 46; action terminal")
+        self.exabgp.announce("destination 10.2.0.0/24", "discard")
+        self.daemon.wait_ruleset([
+            ("meta nfproto ipv4 ip daddr 10.2.0.2/32", "ip dscp set 46 continue"),
+            ("meta nfproto ipv4 ip daddr 10.2.0.0/24", "drop"),
+        ])
+
     def test_redirect_is_not_installed(self):
         self.session()
         self.exabgp.announce("destination 10.7.7.0/24", "redirect 65500:12345")
@@ -204,6 +214,14 @@ class RulesToPeer(ExaBGPTest):
             received,
         )
         self.assertIn("flow source-ipv6 2001:db8:7::/48/0 port =53 flow-label =77", received)
+
+    def test_several_actions_and_the_terminal_bit(self):
+        self.session()
+        self.daemon.command("announce flowspec destination 198.51.100.0/24 then mark 46 continue")
+        nlri = "flow destination-ipv4 198.51.100.0/24"
+        received = wait_for(lambda: self.exabgp.received().get(nlri), "the rule")
+        communities = sorted(c["string"] for c in received["extended-community"])
+        self.assertEqual(communities, ["action terminal", "mark 46"])
 
     def test_end_of_rib_is_sent_for_both_families(self):
         self.session()

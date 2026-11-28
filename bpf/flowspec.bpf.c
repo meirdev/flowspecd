@@ -183,7 +183,8 @@ struct fs_rule {
 	__u8 n_flow;
 	__u8 n_tcp;
 	__u8 n_frag;
-	__u8 pad[7];
+	__u8 non_terminal; // T bit: go on to the following rules
+	__u8 pad[6];
 	__u32 dst[4];
 	__u32 dst_mask[4];
 	__u32 src[4];
@@ -371,14 +372,10 @@ struct scan {
 	__u32 run_first;  // ...starting at this one
 	struct cursor indexed;
 	struct cursor wild;
-	// Result: copied out of the matching rule
-	__u8 hit;
-	__u8 verdict;
+	// Result, collected over every rule applied to the packet
+	__u8 drop;
 	__u8 set_dscp;
 	__u8 dscp;
-	__u64 id;
-	__u64 rate;
-	__u64 burst;
 };
 
 static __always_inline int in_ranges(const struct fs_range *r, __u8 n, __u32 v)
@@ -493,8 +490,52 @@ static __always_inline void cursor_open(struct cursor *c, __u32 base,
 	cursor_advance(c);
 }
 
-// Test the rule in `slot`. Returns what a bpf_loop callback returns: 1 to
-// stop (a match, recorded in `s`), 0 to go on.
+// Returns 1 if the token bucket of rule `id` admits a packet of `cost`.
+// Updates are not atomic across CPUs; under contention the enforced rate is
+// approximate, which is acceptable for a mitigation limiter.
+static __always_inline int bucket_admits(__u64 id, __u64 rate, __u64 burst,
+					 __u64 cost)
+{
+	struct fs_bucket *b = bpf_map_lookup_elem(&buckets, &id);
+	__u64 now, elapsed_us, add, tokens;
+
+	if (!b)
+		return 1; // no limiter state: fail open
+
+	now = bpf_ktime_get_ns();
+	elapsed_us = (now - b->last_ns) / 1000;
+	tokens = b->tokens;
+
+	if (elapsed_us >= 1000000) {
+		// At least a second idle refills the bucket completely
+		tokens = burst;
+		b->last_ns = now;
+	} else {
+		add = elapsed_us * rate / 1000000;
+		if (add) {
+			tokens += add;
+			if (tokens > burst)
+				tokens = burst;
+			b->last_ns = now;
+		}
+	}
+
+	if (tokens < cost) {
+		b->tokens = tokens;
+		return 0;
+	}
+	b->tokens = tokens - cost;
+	return 1;
+}
+
+// Test the rule in `slot` and, if it matches, apply it: count it, charge
+// its rate limiter, note its DSCP marking. Returns what a bpf_loop callback
+// returns: 1 to stop scanning, 0 to go on.
+//
+// Scanning stops at a matching rule unless the rule has the T bit, in which
+// case the rules after it get their turn too and their actions add up
+// (RFC 8955 Section 7.3). A drop is final regardless. Of several markings
+// the last one applied wins, as in the nftables backend.
 static __always_inline long try_slot(struct scan *s, __u32 slot)
 {
 	__u32 key = s->rule_base + slot;
@@ -505,14 +546,32 @@ static __always_inline long try_slot(struct scan *s, __u32 slot)
 	if (!rule_matches(r, &s->p))
 		return 0;
 
-	s->hit = 1;
-	s->verdict = r->verdict;
-	s->set_dscp = r->set_dscp;
-	s->dscp = r->dscp;
-	s->id = r->id;
-	s->rate = r->rate;
-	s->burst = r->burst;
-	return 1;
+	int drop = r->verdict == FS_DROP;
+	if (r->verdict == FS_LIMIT_BYTES)
+		drop = !bucket_admits(r->id, r->rate, r->burst, s->p.len);
+	else if (r->verdict == FS_LIMIT_PACKETS)
+		drop = !bucket_admits(r->id, r->rate, r->burst, 1);
+
+	__u64 id = r->id;
+	struct fs_stats *st = bpf_map_lookup_elem(&stats, &id);
+	if (st) {
+		st->matched_packets += 1;
+		st->matched_bytes += s->p.len;
+		if (drop) {
+			st->dropped_packets += 1;
+			st->dropped_bytes += s->p.len;
+		}
+	}
+
+	if (drop) {
+		s->drop = 1;
+		return 1;
+	}
+	if (r->set_dscp) {
+		s->set_dscp = 1;
+		s->dscp = r->dscp;
+	}
+	return r->non_terminal ? 0 : 1;
 }
 
 // bpf_loop callback: test the next candidate rule.
@@ -557,44 +616,6 @@ static __always_inline __u8 frag_bits(__u16 offset, int more)
 // Offsets into the packet are kept small and checked before every use so
 // the verifier can bound them.
 #define FS_MAX_HDR_OFFSET 1024
-
-// Returns 1 if the token bucket of rule `id` admits a packet of `cost`.
-// Updates are not atomic across CPUs; under contention the enforced rate is
-// approximate, which is acceptable for a mitigation limiter.
-static __always_inline int bucket_admits(__u64 id, __u64 rate, __u64 burst,
-					 __u64 cost)
-{
-	struct fs_bucket *b = bpf_map_lookup_elem(&buckets, &id);
-	__u64 now, elapsed_us, add, tokens;
-
-	if (!b)
-		return 1; // no limiter state: fail open
-
-	now = bpf_ktime_get_ns();
-	elapsed_us = (now - b->last_ns) / 1000;
-	tokens = b->tokens;
-
-	if (elapsed_us >= 1000000) {
-		// At least a second idle refills the bucket completely
-		tokens = burst;
-		b->last_ns = now;
-	} else {
-		add = elapsed_us * rate / 1000000;
-		if (add) {
-			tokens += add;
-			if (tokens > burst)
-				tokens = burst;
-			b->last_ns = now;
-		}
-	}
-
-	if (tokens < cost) {
-		b->tokens = tokens;
-		return 0;
-	}
-	b->tokens = tokens - cost;
-	return 1;
-}
 
 SEC("xdp")
 int flowspec(struct xdp_md *ctx)
@@ -815,27 +836,7 @@ int flowspec(struct xdp_md *ctx)
 	}
 	// Each iteration consumes one candidate; a rule is in one list only
 	bpf_loop(indexed_count + wild_count, scan_rule, &s, 0);
-	if (!s.hit)
-		return XDP_PASS;
-
-	// Apply the first matching rule
-	int drop = s.verdict == FS_DROP;
-	if (s.verdict == FS_LIMIT_BYTES)
-		drop = !bucket_admits(s.id, s.rate, s.burst, p->len);
-	else if (s.verdict == FS_LIMIT_PACKETS)
-		drop = !bucket_admits(s.id, s.rate, s.burst, 1);
-
-	struct fs_stats *st = bpf_map_lookup_elem(&stats, &s.id);
-	if (st) {
-		st->matched_packets += 1;
-		st->matched_bytes += p->len;
-		if (drop) {
-			st->dropped_packets += 1;
-			st->dropped_bytes += p->len;
-		}
-	}
-
-	if (drop)
+	if (s.drop)
 		return XDP_DROP;
 
 	if (s.set_dscp) {

@@ -153,9 +153,10 @@ class Flowspecd:
         """The rules flowspecd would have installed now, in evaluation order.
 
         Each rule is `(match, action)`: the nftables match statements, and
-        what happens to matching packets, one of `drop`, `accept`,
-        `ip dscp set N accept`, or `limit <rate>` optionally followed by the
-        action applied under the limit.
+        what happens to matching packets. The action is `drop`, `accept`,
+        `ip dscp set N accept`, or `limit <rate>` optionally followed by
+        what is done under the limit. An action ending in `continue`
+        belongs to a rule that does not stop evaluation (the T bit).
         """
         last = self.process.stdout().split(self.TRANSACTION)[-1]
         commands = [
@@ -163,32 +164,64 @@ class Flowspecd:
         ]
 
         limits = {}  # limiter name -> rate
-        chains = {}  # chain name -> text describing what it does
-        rules = []
+        chains = {}  # chain name -> its rules
         for command in commands:
             found = re.fullmatch(r"add limit inet flowspec (\S+) \{ rate over (.+) \}", command)
             if found:
                 limits[found.group(1)] = found.group(2)
-                continue
             found = re.fullmatch(r"add rule inet flowspec (\S+) (.+)", command)
-            if not found:
+            if found:
+                chains.setdefault(found.group(1), []).append(found.group(2))
+
+        def statements(text):
+            """Action statements without the bookkeeping: counters go, and a
+            named limiter that drops becomes `limit <rate>`."""
+            text = re.sub(r'counter name "\S+"', "", text)
+            text = re.sub(
+                r'limit name "(\S+)"\s+drop', lambda found: "limit " + limits[found.group(1)], text
+            )
+            return " ".join(text.split())
+
+        def chain(name):
+            return " ".join(filter(None, (statements(body) for body in chains[name])))
+
+        def continuing(action):
+            return (action + " continue").strip()
+
+        rules = []
+        for body in chains.get("filter", []):
+            body = re.sub(r' comment "\S+"$', "", body)
+
+            # A rule that does not stop evaluation and has alternatives:
+            # they are in a chain of their own, each going to the actions
+            found = re.fullmatch(r"jump (\S+)", body)
+            if found:
+                for alternative in chains[found.group(1)]:
+                    match, actions = re.fullmatch(r"(.+) goto (\S+)", alternative).groups()
+                    rules.append((match, continuing(chain(actions))))
                 continue
-            chain, body = found.groups()
-            if chain != "filter":
-                # A rate-limited rule's own chain: the limiter, then the
-                # action for traffic under the limit
-                limited = re.fullmatch(r'limit name "(\S+)" counter name "\S+" drop', body)
-                if limited:
-                    chains[chain] = "limit " + limits[limited.group(1)]
-                elif body != "accept":
-                    chains[chain] += " " + body
-                continue
-            found = re.fullmatch(r'(.+) counter name "\S+" (.+) comment "\S+"', body)
+
+            found = re.fullmatch(r'(.+?) (counter name "\S+".*)', body)
             if not found:
-                raise AssertionError("unrecognised rule: " + command)
-            match, action = found.groups()
-            jump = re.fullmatch(r"goto (\S+)", action)
-            rules.append((match, chains[jump.group(1)] if jump else action))
+                raise AssertionError("unrecognised rule: " + body)
+            match, rest = found.groups()
+
+            # A rate-limited rule that stops: its chain drops what is over
+            # the limit and accepts the rest. The accept is only spelled
+            # out when something else (a marking) happens first.
+            goto = re.fullmatch(r'counter name "\S+" goto (\S+)', rest)
+            if goto:
+                action = chain(goto.group(1))
+                bare = re.fullmatch(r"(limit \S+(?: bytes/second)?) accept", action)
+                rules.append((match, bare.group(1) if bare else action))
+                continue
+
+            # Written in the main chain: without a verdict at the end,
+            # evaluation goes on with the next rule
+            action = statements(rest)
+            if action != "drop" and not action.endswith("accept"):
+                action = continuing(action)
+            rules.append((match, action))
         return rules
 
     def wait_ruleset(self, expected, what=None, timeout=15.0):
