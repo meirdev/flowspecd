@@ -3,8 +3,10 @@
 //!
 //! The kernel side is `bpf/flowspec.bpf.c`, compiled by `build.rs` and
 //! embedded here. This module translates each [`Rule`] into the fixed-size
-//! [`FsRule`] the program scans, and replaces the ruleset by filling the
-//! inactive half of the `rules` map and then switching to it.
+//! [`FsRule`] the program scans, builds a prefix index over them so a packet
+//! is only compared with rules that can match its address ([`Plan`]), and
+//! replaces the ruleset by filling the inactive bank of the maps and then
+//! switching to it.
 //!
 //! Compared with nftables: packets are judged on ingress of the attached
 //! interfaces whether they are forwarded or addressed to this host; there is
@@ -15,6 +17,7 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::sync::{Arc, Mutex};
 
+use aya::maps::lpm_trie::{Key as LpmKey, LpmTrie};
 use aya::maps::{Array, HashMap as BpfHashMap, MapData, PerCpuHashMap, PerCpuValues};
 use aya::programs::{Xdp, XdpMode};
 use aya::{Ebpf, Pod};
@@ -27,6 +30,8 @@ use super::{Backend, BackendError, RuleStats, StatsSource};
 
 /// Rules one ruleset can hold (FS_MAX_RULES in the eBPF program)
 pub const MAX_RULES: usize = 512;
+/// Slots one ruleset's candidate lists can take (FS_MAX_CANDIDATES)
+const MAX_CANDIDATES: usize = 8 * MAX_RULES;
 /// Value ranges per numeric field (FS_MAX_RANGES)
 const MAX_RANGES: usize = 4;
 /// Alternatives per bitmask field (FS_MAX_BITS)
@@ -136,19 +141,159 @@ struct FsBucket {
     tokens: u64,
 }
 
-/// Which half of the rules map is live (`struct fs_active`)
+/// Where one bank's candidate lists are (`struct fs_layout`)
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
-struct FsActive {
-    base: u32,
+struct FsLayout {
+    wild_start: u32,
+    wild_count: u32,
+    index_kind: u32,
+    pad: u32,
+}
+
+/// A candidate list as a span of the bank's candidates (`struct fs_span`)
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+struct FsSpan {
+    start: u32,
     count: u32,
 }
+
+/// Data part of `struct fs_lpm_key`: bank, family, 16 address bytes, 2 pad
+type LpmData = [u8; 20];
+/// Bits of the LPM key before the address (bank and family)
+const LPM_FIXED_BITS: u32 = 16;
 
 // SAFETY: plain `repr(C)` structs of integers with no padding bytes
 unsafe impl Pod for FsRule {}
 unsafe impl Pod for FsStats {}
 unsafe impl Pod for FsBucket {}
-unsafe impl Pod for FsActive {}
+unsafe impl Pod for FsLayout {}
+unsafe impl Pod for FsSpan {}
+
+/// Which address the prefix index is keyed by (FS_INDEX_*)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndexKind {
+    /// No index: every rule is tried for every packet
+    None = 0,
+    Destination = 1,
+    Source = 2,
+}
+
+/// A prefix the LPM index can hold: plain most-significant-bits prefixes
+/// only, so not an IPv6 prefix with an offset
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IndexPrefix {
+    family: u8,
+    /// Network byte order, IPv4 in the first four bytes
+    addr: [u8; 16],
+    len: u8,
+}
+
+impl IndexPrefix {
+    /// The prefix a rule puts on the indexed address, if it is indexable
+    fn of(rule: &FsRule, kind: IndexKind) -> Option<Self> {
+        let (present, addr, mask) = match kind {
+            IndexKind::None => return None,
+            IndexKind::Destination => (rule.has_dst, rule.dst, rule.dst_mask),
+            IndexKind::Source => (rule.has_src, rule.src, rule.src_mask),
+        };
+        if present == 0 {
+            return None;
+        }
+        let mask = u128::from_be_bytes(mask);
+        let len = mask.leading_ones();
+        // Ones followed only by zeros, or it is not a plain prefix
+        if mask.count_ones() != len {
+            return None;
+        }
+        Some(Self {
+            family: rule.family,
+            addr,
+            len: len as u8,
+        })
+    }
+
+    /// True if every address in `other` is also in `self`
+    fn covers(&self, other: &Self) -> bool {
+        if self.family != other.family || self.len > other.len {
+            return false;
+        }
+        let keep = u128::MAX.checked_shl(128 - self.len as u32).unwrap_or(0);
+        u128::from_be_bytes(self.addr) & keep == u128::from_be_bytes(other.addr) & keep
+    }
+}
+
+/// How a ruleset is laid out for lookup: which rules the index finds by
+/// prefix, and which have to be tried for every packet.
+///
+/// A packet's address is matched to the longest indexed prefix that
+/// contains it. The rules that can match such a packet are those whose own
+/// prefix covers that longest one, so each indexed prefix gets the list of
+/// exactly those rules. Lists hold rule slots in ascending order, which is
+/// evaluation order.
+#[derive(Debug, PartialEq, Eq)]
+struct Plan {
+    kind: IndexKind,
+    /// Rules with no indexable prefix
+    wild: Vec<u32>,
+    /// For each distinct indexed prefix, the rules whose prefix covers it
+    lists: Vec<(IndexPrefix, Vec<u32>)>,
+}
+
+impl Plan {
+    fn for_kind(rules: &[FsRule], kind: IndexKind) -> Self {
+        let prefixes: Vec<Option<IndexPrefix>> =
+            rules.iter().map(|r| IndexPrefix::of(r, kind)).collect();
+
+        let mut wild = Vec::new();
+        let mut lists: Vec<(IndexPrefix, Vec<u32>)> = Vec::new();
+        for (slot, prefix) in prefixes.iter().enumerate() {
+            match prefix {
+                None => wild.push(slot as u32),
+                Some(p) if lists.iter().all(|(known, _)| known != p) => {
+                    lists.push((*p, Vec::new()))
+                }
+                Some(_) => {}
+            }
+        }
+        for (target, list) in &mut lists {
+            for (slot, prefix) in prefixes.iter().enumerate() {
+                if prefix.is_some_and(|p| p.covers(target)) {
+                    list.push(slot as u32);
+                }
+            }
+        }
+
+        // With nothing indexed there is no point in a lookup
+        let kind = if lists.is_empty() { IndexKind::None } else { kind };
+        Self { kind, wild, lists }
+    }
+
+    /// Slots the candidate lists take in the map
+    fn candidates(&self) -> usize {
+        self.wild.len() + self.lists.iter().map(|(_, l)| l.len()).sum::<usize>()
+    }
+
+    /// Most rules any one packet has to be compared with
+    fn worst_scan(&self) -> usize {
+        self.wild.len() + self.lists.iter().map(|(_, l)| l.len()).max().unwrap_or(0)
+    }
+
+    /// The layout with the shortest worst-case scan that fits the map.
+    /// Indexing by destination and by source are both tried: mitigation
+    /// rules usually pin one of them. Without an index every rule is in the
+    /// wild list, which always fits.
+    fn best(rules: &[FsRule]) -> Self {
+        [IndexKind::Destination, IndexKind::Source, IndexKind::None]
+            .into_iter()
+            .map(|kind| Self::for_kind(rules, kind))
+            .filter(|plan| plan.candidates() <= MAX_CANDIDATES)
+            // min_by_key keeps the first of equals: destination, then source
+            .min_by_key(Plan::worst_scan)
+            .expect("the unindexed plan always fits")
+    }
+}
 
 /// Translate a rule into the form the eBPF program scans
 fn compile(rule: &Rule) -> Result<FsRule, XdpError> {
@@ -280,12 +425,17 @@ struct Kernel {
     /// Owns the program and its attachments; dropping it detaches them
     ebpf: Ebpf,
     rules: Array<MapData, FsRule>,
-    active: Array<MapData, FsActive>,
+    candidates: Array<MapData, u32>,
+    prefixes: LpmTrie<MapData, LpmData, FsSpan>,
+    layout: Array<MapData, FsLayout>,
+    active: Array<MapData, u32>,
     /// Shared with the metrics thread
     stats: Arc<Mutex<StatsMap>>,
     buckets: BpfHashMap<MapData, u64, FsBucket>,
-    /// First index of the half of `rules` the program reads now
-    live_base: u32,
+    /// The bank (0 or 1) the program reads now
+    live_bank: u32,
+    /// Index entries currently in the map for each bank
+    prefix_keys: [Vec<LpmKey<LpmData>>; 2],
     /// Rules installed now, with the (rate, burst) of the limited ones
     installed: HashMap<u64, Option<(u64, u64)>>,
 }
@@ -396,6 +546,10 @@ impl Kernel {
                 .ok_or_else(|| XdpError::Kernel(format!("map {} missing from the object", name)))
         };
         let rules = Array::try_from(take("rules")?).map_err(|e| kernel("map rules", e))?;
+        let candidates =
+            Array::try_from(take("candidates")?).map_err(|e| kernel("map candidates", e))?;
+        let prefixes = LpmTrie::try_from(take("prefixes")?).map_err(|e| kernel("map prefixes", e))?;
+        let layout = Array::try_from(take("layout")?).map_err(|e| kernel("map layout", e))?;
         let active = Array::try_from(take("active")?).map_err(|e| kernel("map active", e))?;
         let stats = PerCpuHashMap::try_from(take("stats")?).map_err(|e| kernel("map stats", e))?;
         let buckets = BpfHashMap::try_from(take("buckets")?).map_err(|e| kernel("map buckets", e))?;
@@ -403,10 +557,14 @@ impl Kernel {
         let mut state = Self {
             ebpf,
             rules,
+            candidates,
+            prefixes,
+            layout,
             active,
             stats: Arc::new(Mutex::new(stats)),
             buckets,
-            live_base: 0,
+            live_bank: 0,
+            prefix_keys: [Vec::new(), Vec::new()],
             installed: HashMap::new(),
         };
         state
@@ -430,17 +588,66 @@ impl Kernel {
             .get() as usize;
         let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
 
-        // 1. Write the new ruleset into the half the program is not reading
-        let base = if self.live_base == 0 {
-            MAX_RULES as u32
-        } else {
-            0
-        };
-        for (i, rule) in compiled.iter().enumerate() {
+        // 1. Build the new ruleset in the bank the program is not reading.
+        //    First clear the index entries the bank still holds from two
+        //    commits ago; nothing has read them since the last switch.
+        let bank = 1 - self.live_bank;
+        for key in std::mem::take(&mut self.prefix_keys[bank as usize]) {
+            if let Err(e) = self.prefixes.remove(&key) {
+                warn!("XDP: could not remove a stale index entry: {}", e);
+            }
+        }
+
+        let rule_base = bank * MAX_RULES as u32;
+        for (slot, rule) in compiled.iter().enumerate() {
             self.rules
-                .set(base + i as u32, rule, 0)
+                .set(rule_base + slot as u32, rule, 0)
                 .map_err(|e| kernel("writing a rule", e))?;
         }
+
+        // Candidate lists: the wild list first, then one per indexed prefix
+        let plan = Plan::best(compiled);
+        let candidate_base = bank * MAX_CANDIDATES as u32;
+        let mut next_candidate = 0u32;
+        let mut write_list = |candidates: &mut Array<MapData, u32>, list: &[u32]| {
+            let span = FsSpan {
+                start: next_candidate,
+                count: list.len() as u32,
+            };
+            for slot in list {
+                candidates
+                    .set(candidate_base + next_candidate, slot, 0)
+                    .map_err(|e| kernel("writing a candidate list", e))?;
+                next_candidate += 1;
+            }
+            Ok::<FsSpan, XdpError>(span)
+        };
+
+        let wild = write_list(&mut self.candidates, &plan.wild)?;
+        for (prefix, list) in &plan.lists {
+            let span = write_list(&mut self.candidates, list)?;
+
+            let mut data: LpmData = [0; 20];
+            data[0] = bank as u8;
+            data[1] = prefix.family;
+            data[2..18].copy_from_slice(&prefix.addr);
+            let key = LpmKey::new(LPM_FIXED_BITS + prefix.len as u32, data);
+            self.prefixes
+                .insert(&key, &span, 0)
+                .map_err(|e| kernel("writing an index entry", e))?;
+            // Remembered even if a later step fails, so it gets cleaned up
+            self.prefix_keys[bank as usize].push(key);
+        }
+
+        let layout = FsLayout {
+            wild_start: wild.start,
+            wild_count: wild.count,
+            index_kind: plan.kind as u32,
+            pad: 0,
+        };
+        self.layout
+            .set(bank, &layout, 0)
+            .map_err(|e| kernel("writing the bank layout", e))?;
 
         // 2. Give new rules their counters and limiter state. A rule that
         //    was already installed keeps both, unless its rate changed.
@@ -472,16 +679,12 @@ impl Kernel {
             next.insert(rule.id, limit);
         }
 
-        // 3. Switch. One 8-byte write: the program sees the old ruleset or
+        // 3. Switch. One 32-bit write: the program sees the old ruleset or
         //    the new one, never part of each.
-        let active = FsActive {
-            base,
-            count: compiled.len() as u32,
-        };
         self.active
-            .set(0, &active, 0)
+            .set(0, &bank, 0)
             .map_err(|e| kernel("activating the ruleset", e))?;
-        self.live_base = base;
+        self.live_bank = bank;
 
         // 4. Drop the state of rules that are gone. Failures here only leak
         //    a map entry until the next commit.
@@ -674,6 +877,139 @@ mod tests {
         let adjacent = [0x05, 0x01, 1, 0x01, 2, 0x01, 3, 0x01, 4, 0x81, 5];
         let r = compile(&rule(Afi::Ipv4, &adjacent, &DISCARD)).unwrap();
         assert_eq!((r.n_dport, r.dport[0]), (1, FsRange { lo: 1, hi: 5 }));
+    }
+
+    /// Compile rules given in the pipe syntax
+    fn compiled(rules: &[&str]) -> Vec<FsRule> {
+        use crate::bgp::command::parse_command;
+        rules
+            .iter()
+            .map(|text| {
+                let nlri = parse_command(&format!("announce flowspec {}", text)).unwrap().flowspec;
+                compile(&Rule::compile(&nlri, &DISCARD).unwrap()).unwrap()
+            })
+            .collect()
+    }
+
+    /// The candidate list a plan gives for the prefix written as `text`
+    fn list_for<'a>(plan: &'a Plan, text: &str) -> &'a [u32] {
+        let (addr, len) = text.split_once('/').unwrap();
+        let len: u8 = len.parse().unwrap();
+        let mut bytes = [0u8; 16];
+        let family = match addr.parse::<std::net::IpAddr>().unwrap() {
+            std::net::IpAddr::V4(a) => {
+                bytes[..4].copy_from_slice(&a.octets());
+                4
+            }
+            std::net::IpAddr::V6(a) => {
+                bytes = a.octets();
+                6
+            }
+        };
+        let wanted = IndexPrefix { family, addr: bytes, len };
+        &plan
+            .lists
+            .iter()
+            .find(|(prefix, _)| *prefix == wanted)
+            .unwrap_or_else(|| panic!("no list for {}", text))
+            .1
+    }
+
+    #[test]
+    fn test_plan_lists_rules_covering_each_prefix() {
+        let rules = compiled(&[
+            "destination 10.2.0.2/32 destination-port =1", // 0
+            "destination-port =2",                         // 1: no prefix
+            "destination 10.2.0.0/16",                     // 2
+            "destination 10.2.0.2/32 destination-port =3", // 3
+            "destination 10.0.0.0/8",                      // 4
+            "destination 192.168.0.0/16",                  // 5
+        ]);
+        let plan = Plan::best(&rules);
+
+        assert_eq!(plan.kind, IndexKind::Destination);
+        assert_eq!(plan.wild, [1]);
+        // A packet whose longest match is the /32 can match the /32 rules
+        // and every rule on a prefix containing it, in slot order
+        assert_eq!(list_for(&plan, "10.2.0.2/32"), [0, 2, 3, 4]);
+        assert_eq!(list_for(&plan, "10.2.0.0/16"), [2, 4]);
+        assert_eq!(list_for(&plan, "10.0.0.0/8"), [4]);
+        assert_eq!(list_for(&plan, "192.168.0.0/16"), [5]);
+        assert_eq!(plan.lists.len(), 4);
+        assert_eq!(plan.candidates(), 1 + 4 + 2 + 1 + 1);
+        // Worst case: the wild rule plus the longest list
+        assert_eq!(plan.worst_scan(), 5);
+    }
+
+    #[test]
+    fn test_plan_picks_the_address_that_narrows_most() {
+        // Many sources hitting one destination: index by source
+        let rules = compiled(&[
+            "source 198.51.100.1/32 destination 10.2.0.2/32",
+            "source 198.51.100.2/32 destination 10.2.0.2/32",
+            "source 198.51.100.3/32 destination 10.2.0.2/32",
+        ]);
+        let plan = Plan::best(&rules);
+        assert_eq!(plan.kind, IndexKind::Source);
+        assert_eq!(plan.worst_scan(), 1);
+
+        // Many destinations from one source: index by destination
+        let rules = compiled(&[
+            "source 198.51.100.1/32 destination 10.2.0.1/32",
+            "source 198.51.100.1/32 destination 10.2.0.2/32",
+            "source 198.51.100.1/32 destination 10.2.0.3/32",
+        ]);
+        assert_eq!(Plan::best(&rules).kind, IndexKind::Destination);
+
+        // No usable prefix: no index, every rule is tried
+        let rules = compiled(&["destination-port =80", "protocol =udp"]);
+        let plan = Plan::best(&rules);
+        assert_eq!(plan.kind, IndexKind::None);
+        assert_eq!(plan.wild, [0, 1]);
+        assert!(plan.lists.is_empty());
+
+        assert_eq!(Plan::best(&[]).kind, IndexKind::None);
+    }
+
+    #[test]
+    fn test_plan_families_and_offset_prefixes() {
+        let rules = compiled(&[
+            "destination 2001:db8::/32",             // 0
+            "destination 2001:db8:1::/48",           // 1
+            "destination ::1234:5678:0:0/96/64",     // 2: offset, not indexable
+            "destination 32.1.13.184/32",            // 3: same leading bytes as 2001:db8::
+        ]);
+        let plan = Plan::best(&rules);
+        assert_eq!(plan.wild, [2]);
+        assert_eq!(list_for(&plan, "2001:db8:1::/48"), [0, 1]);
+        assert_eq!(list_for(&plan, "2001:db8::/32"), [0]);
+        // The IPv4 rule is not confused with the IPv6 prefix it resembles
+        assert_eq!(list_for(&plan, "32.1.13.184/32"), [3]);
+    }
+
+    #[test]
+    fn test_plan_falls_back_when_lists_do_not_fit() {
+        // 16 nested prefixes with 32 rules each: the list of the k-th
+        // holds 32*k rules, 4352 slots in total, more than the map has
+        let mut texts = Vec::new();
+        for level in 0..16 {
+            for port in 0..32 {
+                texts.push(format!(
+                    "destination 10.0.0.0/{} destination-port ={}",
+                    8 + level,
+                    1000 + level * 32 + port
+                ));
+            }
+        }
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let rules = compiled(&refs);
+
+        assert!(Plan::for_kind(&rules, IndexKind::Destination).candidates() > MAX_CANDIDATES);
+        let plan = Plan::best(&rules);
+        // Still correct, just unindexed: every rule in the wild list
+        assert_eq!(plan.kind, IndexKind::None);
+        assert_eq!(plan.wild.len(), 512);
+        assert_eq!(plan.candidates(), 512);
     }
 
     #[test]
