@@ -1,12 +1,13 @@
 use prometheus::{Encoder, GaugeVec, Opts, Registry, TextEncoder};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::process::Command;
 use std::sync::Arc;
 use std::thread;
 use sysinfo::Networks;
 use tiny_http::{Response, Server};
 
-const TABLE_NAME: &str = "flowspec";
+use crate::backend::nftables::{DROP_COUNTER_SUFFIX, MATCH_COUNTER_SUFFIX, TABLE_NAME};
 
 #[derive(Debug, Deserialize)]
 struct NftOutput {
@@ -17,40 +18,70 @@ struct NftOutput {
 #[serde(untagged)]
 #[allow(dead_code)]
 enum NftObject {
-    Rule { rule: NftRule },
+    Counter { counter: NamedCounter },
     Other(serde_json::Value),
 }
 
+/// A named counter object, as listed by `nft -j`
 #[derive(Debug, Deserialize)]
-struct NftRule {
+struct NamedCounter {
+    name: String,
     table: String,
-    comment: Option<String>,
-    expr: Vec<NftExpr>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-#[allow(dead_code)]
-enum NftExpr {
-    Counter { counter: Counter },
-    Other(serde_json::Value),
-}
-
-#[derive(Debug, Deserialize)]
-struct Counter {
     packets: u64,
     bytes: u64,
 }
 
 /// Collected metrics for a single rule
-/// For rate-limit rules: first counter = matched, second counter = dropped
-/// For drop/accept rules: only one counter (matched = dropped for drop action)
+#[derive(Debug, Default, PartialEq)]
 struct RuleMetrics {
-    comment: String,
+    rule: String,
     matched_packets: u64,
     matched_bytes: u64,
     dropped_packets: u64,
     dropped_bytes: u64,
+}
+
+/// Turn `nft -j list table` output into per-rule metrics.
+///
+/// Each rule owns counters named `<rule id>_m` (matched, not dropped
+/// outright) and/or `<rule id>_d` (dropped): a drop rule has only `_d`, an
+/// accept rule only `_m`, a rate-limited rule both. A rule's matched total
+/// is whichever counter saw every packet: `_m` when present, else `_d`.
+fn parse_nft_metrics(json: &str) -> Vec<RuleMetrics> {
+    let Ok(output) = serde_json::from_str::<NftOutput>(json) else {
+        return Vec::new();
+    };
+
+    let mut rules: BTreeMap<String, (Option<NamedCounter>, Option<NamedCounter>)> = BTreeMap::new();
+    for object in output.nftables {
+        let NftObject::Counter { counter } = object else {
+            continue;
+        };
+        if counter.table != TABLE_NAME {
+            continue;
+        }
+        if let Some(rule) = counter.name.strip_suffix(MATCH_COUNTER_SUFFIX) {
+            let rule = rule.to_string();
+            rules.entry(rule).or_default().0 = Some(counter);
+        } else if let Some(rule) = counter.name.strip_suffix(DROP_COUNTER_SUFFIX) {
+            let rule = rule.to_string();
+            rules.entry(rule).or_default().1 = Some(counter);
+        }
+    }
+
+    rules
+        .into_iter()
+        .map(|(rule, (matched, dropped))| {
+            let total = matched.as_ref().or(dropped.as_ref());
+            RuleMetrics {
+                rule,
+                matched_packets: total.map_or(0, |c| c.packets),
+                matched_bytes: total.map_or(0, |c| c.bytes),
+                dropped_packets: dropped.as_ref().map_or(0, |c| c.packets),
+                dropped_bytes: dropped.as_ref().map_or(0, |c| c.bytes),
+            }
+        })
+        .collect()
 }
 
 /// Query nftables and collect metrics for all rules
@@ -59,58 +90,10 @@ fn collect_nft_metrics() -> Vec<RuleMetrics> {
         .args(["-j", "list", "table", "inet", TABLE_NAME])
         .output();
 
-    let output = match output {
-        Ok(o) if o.status.success() => o,
-        _ => return Vec::new(),
-    };
-
-    let json_str = String::from_utf8_lossy(&output.stdout);
-    let nft_output: NftOutput = match serde_json::from_str(&json_str) {
-        Ok(o) => o,
-        Err(_) => return Vec::new(),
-    };
-
-    let mut metrics = Vec::new();
-
-    for obj in nft_output.nftables {
-        if let NftObject::Rule { rule } = obj {
-            // Only include rules from flowspec table
-            if rule.table != TABLE_NAME {
-                continue;
-            }
-
-            let comment = rule.comment.unwrap_or_else(|| "unknown".to_string());
-
-            // Collect all counters in this rule
-            let counters: Vec<&Counter> = rule
-                .expr
-                .iter()
-                .filter_map(|e| match e {
-                    NftExpr::Counter { counter } => Some(counter),
-                    _ => None,
-                })
-                .collect();
-
-            if counters.is_empty() {
-                continue;
-            }
-
-            // First counter = matched packets
-            // Second counter (if exists) = dropped packets (for rate-limit)
-            let matched = counters[0];
-            let dropped = counters.get(1).unwrap_or(&matched);
-
-            metrics.push(RuleMetrics {
-                comment,
-                matched_packets: matched.packets,
-                matched_bytes: matched.bytes,
-                dropped_packets: dropped.packets,
-                dropped_bytes: dropped.bytes,
-            });
-        }
+    match output {
+        Ok(o) if o.status.success() => parse_nft_metrics(&String::from_utf8_lossy(&o.stdout)),
+        _ => Vec::new(),
     }
-
-    metrics
 }
 
 /// Start the metrics HTTP server on the given port
@@ -269,21 +252,20 @@ pub fn start_server(port: u16) {
                 net_rx_errors_gauge.reset();
                 net_tx_errors_gauge.reset();
 
-                // Collect nftables metrics. One FlowSpec rule can be several
-                // nft rules with the same comment, so sum per label.
+                // Collect nftables metrics
                 for m in collect_nft_metrics() {
                     matched_packets_gauge
-                        .with_label_values(&[&m.comment])
-                        .add(m.matched_packets as f64);
+                        .with_label_values(&[&m.rule])
+                        .set(m.matched_packets as f64);
                     matched_bytes_gauge
-                        .with_label_values(&[&m.comment])
-                        .add(m.matched_bytes as f64);
+                        .with_label_values(&[&m.rule])
+                        .set(m.matched_bytes as f64);
                     dropped_packets_gauge
-                        .with_label_values(&[&m.comment])
-                        .add(m.dropped_packets as f64);
+                        .with_label_values(&[&m.rule])
+                        .set(m.dropped_packets as f64);
                     dropped_bytes_gauge
-                        .with_label_values(&[&m.comment])
-                        .add(m.dropped_bytes as f64);
+                        .with_label_values(&[&m.rule])
+                        .set(m.dropped_bytes as f64);
                 }
 
                 // Collect network interface metrics
@@ -329,4 +311,53 @@ pub fn start_server(port: u16) {
             let _ = request.respond(response);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_nft_metrics() {
+        // Shape of `nft -j list table inet flowspec`: metainfo, table, named
+        // counters, chains and rules mixed in one array
+        let json = r#"{"nftables": [
+            {"metainfo": {"version": "1.0.9", "json_schema_version": 1}},
+            {"table": {"family": "inet", "name": "flowspec", "handle": 1}},
+            {"counter": {"family": "inet", "name": "fs_aa_d", "table": "flowspec", "handle": 2, "packets": 7, "bytes": 700}},
+            {"counter": {"family": "inet", "name": "fs_bb_m", "table": "flowspec", "handle": 3, "packets": 100, "bytes": 9000}},
+            {"counter": {"family": "inet", "name": "fs_bb_d", "table": "flowspec", "handle": 4, "packets": 40, "bytes": 3600}},
+            {"counter": {"family": "inet", "name": "fs_cc_m", "table": "flowspec", "handle": 5, "packets": 3, "bytes": 180}},
+            {"counter": {"family": "inet", "name": "unrelated", "table": "flowspec", "handle": 6, "packets": 1, "bytes": 1}},
+            {"counter": {"family": "inet", "name": "fs_zz_d", "table": "other", "handle": 7, "packets": 1, "bytes": 1}},
+            {"chain": {"family": "inet", "table": "flowspec", "name": "filter", "handle": 8}},
+            {"rule": {"family": "inet", "table": "flowspec", "chain": "filter", "handle": 9, "expr": []}}
+        ]}"#;
+
+        let metrics = parse_nft_metrics(json);
+        let rule = |name: &str, m: (u64, u64), d: (u64, u64)| RuleMetrics {
+            rule: name.to_string(),
+            matched_packets: m.0,
+            matched_bytes: m.1,
+            dropped_packets: d.0,
+            dropped_bytes: d.1,
+        };
+        assert_eq!(
+            metrics,
+            vec![
+                // drop rule: everything matched was dropped
+                rule("fs_aa", (7, 700), (7, 700)),
+                // rate limit: 100 matched, 40 of them over the limit
+                rule("fs_bb", (100, 9000), (40, 3600)),
+                // accept rule: nothing dropped
+                rule("fs_cc", (3, 180), (0, 0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_nft_metrics_garbage() {
+        assert!(parse_nft_metrics("").is_empty());
+        assert!(parse_nft_metrics("{}").is_empty());
+    }
 }

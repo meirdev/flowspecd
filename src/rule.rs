@@ -222,6 +222,7 @@ pub struct Action {
 
 /// Stable identifier of a rule, derived from its NLRI. The same NLRI gives
 /// the same id across restarts, so backends can use it to find their state.
+/// It is spelled `fs_<16 hex digits>`, a valid identifier in most backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RuleId(u64);
 
@@ -240,7 +241,7 @@ impl RuleId {
 
 impl fmt::Display for RuleId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "fs-{:016x}", self.0)
+        write!(f, "fs_{:016x}", self.0)
     }
 }
 
@@ -897,7 +898,7 @@ mod tests {
         // The id follows the NLRI, not the action
         assert_eq!(a.id, b.id);
         assert_ne!(a.id, c.id);
-        assert_eq!(a.id.to_string().len(), "fs-".len() + 16);
+        assert_eq!(a.id.to_string().len(), "fs_".len() + 16);
 
         // Same components in the other address family are a different rule
         let mut v6 = port(80);

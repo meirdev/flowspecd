@@ -261,7 +261,7 @@ pub fn encode_flowspec_nlri(nlri: &FlowSpecNlri) -> Vec<u8> {
 }
 
 /// Encode a single FlowSpec component
-fn encode_component(component: &Component) -> Vec<u8> {
+pub fn encode_component(component: &Component) -> Vec<u8> {
     match component {
         Component::DestinationPrefix(prefix) => encode_prefix_component(ComponentType::DestinationPrefix, prefix),
         Component::SourcePrefix(prefix) => encode_prefix_component(ComponentType::SourcePrefix, prefix),

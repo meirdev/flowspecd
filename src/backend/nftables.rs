@@ -1,4 +1,7 @@
-use std::process::Command;
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
 use thiserror::Error;
 
 use crate::rule::{
@@ -8,8 +11,18 @@ use crate::rule::{
 
 use super::Backend;
 
-const TABLE_NAME: &str = "flowspec";
+pub const TABLE_NAME: &str = "flowspec";
+/// Scratch table name used to validate a rule with `nft --check`
+const CHECK_TABLE_NAME: &str = "flowspec_check";
 const CHAIN_NAME: &str = "filter";
+const BASE_CHAIN_SPEC: &str = "{ type filter hook forward priority -10; policy accept; }";
+
+/// Each rule owns named counters `<rule id><suffix>`. Being named objects,
+/// they keep their values when the ruleset around them is replaced.
+/// `_m` counts packets a rule matched without dropping them outright,
+/// `_d` counts packets it dropped.
+pub const MATCH_COUNTER_SUFFIX: &str = "_m";
+pub const DROP_COUNTER_SUFFIX: &str = "_d";
 
 /// nft's `tcp flags` covers the low 8 flag bits (FIN..CWR)
 const NFT_TCP_FLAGS_BITS: u16 = 0x00FF;
@@ -24,7 +37,7 @@ const MAX_ALTERNATIVES: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum NftError {
-    #[error("nft command failed: {0}")]
+    #[error("nft failed: {0}")]
     Command(String),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
@@ -32,136 +45,202 @@ pub enum NftError {
     Unsupported(String),
 }
 
+/// Named objects a commit leaves in the table besides the base chain
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Objects {
+    /// Per-rule chains (used by rate-limited rules)
+    chains: BTreeSet<String>,
+    counters: BTreeSet<String>,
+}
+
 pub struct Nftables {
-    initialized: bool,
+    /// Print transactions instead of running nft
+    dry_run: bool,
+    /// What the last successful commit left in the table. `None` means the
+    /// table's content is unknown (startup, or a failed commit) and the next
+    /// commit rebuilds it from scratch.
+    committed: Option<Objects>,
 }
 
 impl Nftables {
-    pub fn new() -> Self {
-        Self { initialized: false }
-    }
-
-    /// Initialize the nftables table and chain
-    pub fn init(&mut self) -> Result<(), NftError> {
-        if self.initialized {
-            return Ok(());
+    pub fn new(dry_run: bool) -> Self {
+        Self {
+            dry_run,
+            committed: None,
         }
-
-        // Create table
-        self.run_nft(&format!("add table inet {}", TABLE_NAME))?;
-
-        // Create chain with priority before standard filter
-        self.run_nft(&format!(
-            "add chain inet {} {} {{ type filter hook forward priority -10; policy accept; }}",
-            TABLE_NAME, CHAIN_NAME
-        ))?;
-
-        self.initialized = true;
-        Ok(())
     }
 
-    fn run_nft(&self, cmd: &str) -> Result<(), NftError> {
-        let output = Command::new("nft").arg(cmd).output()?;
+    /// Feed a script to `nft -f -`, which applies it as one transaction
+    fn run_script(script: &str, check_only: bool) -> Result<(), NftError> {
+        let mut command = Command::new("nft");
+        if check_only {
+            command.arg("--check");
+        }
+        let mut child = command
+            .args(["-f", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
 
+        // Dropping stdin after the write closes the pipe so nft sees EOF
+        child
+            .stdin
+            .take()
+            .expect("stdin was requested as piped")
+            .write_all(script.as_bytes())?;
+
+        let output = child.wait_with_output()?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(NftError::Command(format!("{}: {}", cmd, stderr)));
+            return Err(NftError::Command(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
         }
-
         Ok(())
-    }
-
-    /// Generate the nft commands that install a rule (also used for dry-run)
-    pub fn commands_for_rule(&self, rule: &Rule) -> Result<Vec<String>, NftError> {
-        Ok(render(rule)?
-            .into_iter()
-            .map(|body| {
-                format!(
-                    "add rule inet {} {} {} comment \"{}\"",
-                    TABLE_NAME, CHAIN_NAME, body, rule.id
-                )
-            })
-            .collect())
-    }
-
-    /// Describe how a rule is removed (for dry-run mode)
-    pub fn command_for_remove(&self, rule: &Rule) -> String {
-        format!(
-            "delete rule inet {} {} comment \"{}\"",
-            TABLE_NAME, CHAIN_NAME, rule.id
-        )
-    }
-}
-
-impl Default for Nftables {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
 impl Backend for Nftables {
     type Error = NftError;
 
-    fn apply(&mut self, rule: &Rule) -> Result<(), Self::Error> {
-        // Render first so an inexpressible rule installs nothing at all
-        let commands = self.commands_for_rule(rule)?;
-        self.init()?;
-
-        for command in &commands {
-            if let Err(e) = self.run_nft(command) {
-                // Do not leave part of a rule behind
-                let _ = self.remove(rule);
-                return Err(e);
-            }
+    fn check(&self, rule: &Rule) -> Result<(), Self::Error> {
+        let (body, _) = render_ruleset(CHECK_TABLE_NAME, std::slice::from_ref(rule))?;
+        if self.dry_run {
+            return Ok(());
         }
-        Ok(())
+        // Rendering catches what cannot be expressed; nft itself catches
+        // what it refuses to load (for example an out-of-range rate)
+        let script = format!(
+            "add table inet {t}\nadd chain inet {t} {c} {spec}\n{body}",
+            t = CHECK_TABLE_NAME,
+            c = CHAIN_NAME,
+            spec = BASE_CHAIN_SPEC,
+            body = body
+        );
+        Self::run_script(&script, true)
     }
 
-    fn remove(&mut self, rule: &Rule) -> Result<(), Self::Error> {
-        // All nft rules of one FlowSpec rule carry its id as comment; find
-        // their handles and delete each
-        let output = Command::new("nft")
-            .args(["-a", "list", "chain", "inet", TABLE_NAME, CHAIN_NAME])
-            .output()?;
+    fn commit(&mut self, rules: &[Rule]) -> Result<(), Self::Error> {
+        let (body, objects) = render_ruleset(TABLE_NAME, rules)?;
+        let script = transaction(TABLE_NAME, &body, &objects, self.committed.as_ref());
 
-        if !output.status.success() {
-            return Ok(()); // Chain doesn't exist, nothing to remove
+        if self.dry_run {
+            for line in script.lines() {
+                println!("  [dry-run] nft {}", line);
+            }
+        } else if let Err(e) = Self::run_script(&script, false) {
+            // A failed transaction changes nothing, but stop trusting our
+            // picture of the table and rebuild it next time
+            self.committed = None;
+            return Err(e);
         }
 
-        let marker = format!("comment \"{}\"", rule.id);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for line in stdout.lines() {
-            if !line.contains(&marker) {
-                continue;
-            }
-            if let Some(handle_pos) = line.find("# handle ") {
-                let handle_str = &line[handle_pos + 9..];
-                if let Some(handle) = handle_str.split_whitespace().next() {
-                    self.run_nft(&format!(
-                        "delete rule inet {} {} handle {}",
-                        TABLE_NAME, CHAIN_NAME, handle
-                    ))?;
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    fn clear(&mut self) -> Result<(), Self::Error> {
-        // Delete the entire table (removes all rules)
-        let _ = self.run_nft(&format!("delete table inet {}", TABLE_NAME));
-        self.initialized = false;
+        self.committed = Some(objects);
         Ok(())
     }
 }
 
-/// Render a rule as nft rule bodies (match statements plus action).
+/// Build the script that replaces the table content with `body`.
+///
+/// nft applies a script atomically, so packets are filtered by the old
+/// ruleset until the whole new one is in place. With `previous` known, the
+/// table is kept and only its rules are replaced, which preserves the named
+/// counters of rules present before and after. Otherwise the table is
+/// recreated, clearing whatever an earlier run left behind.
+fn transaction(table: &str, body: &str, objects: &Objects, previous: Option<&Objects>) -> String {
+    // `add table` first so the `delete` below cannot fail on a missing table
+    let mut script = format!("add table inet {}\n", table);
+
+    match previous {
+        None => {
+            script += &format!("delete table inet {t}\nadd table inet {t}\n", t = table);
+            script += &format!(
+                "add chain inet {} {} {}\n",
+                table, CHAIN_NAME, BASE_CHAIN_SPEC
+            );
+        }
+        Some(previous) => {
+            // Removes the rules of every chain; chains and counters stay
+            script += &format!("flush table inet {}\n", table);
+            for chain in previous.chains.difference(&objects.chains) {
+                script += &format!("delete chain inet {} {}\n", table, chain);
+            }
+            for counter in previous.counters.difference(&objects.counters) {
+                script += &format!("delete counter inet {} {}\n", table, counter);
+            }
+        }
+    }
+
+    script + body
+}
+
+/// Render `rules`, in evaluation order, as nft commands for `table`, and
+/// list the named objects those commands create.
+fn render_ruleset(table: &str, rules: &[Rule]) -> Result<(String, Objects), NftError> {
+    let mut script = String::new();
+    let mut objects = Objects::default();
+
+    for rule in rules {
+        let id = rule.id.to_string();
+        let alternatives = render_matches(rule)?;
+
+        let mut counter = |suffix: &str| {
+            let name = format!("{}{}", id, suffix);
+            script.push_str(&format!("add counter inet {} {}\n", table, name));
+            objects.counters.insert(name.clone());
+            format!("counter name \"{}\"", name)
+        };
+        let mark = match (rule.action.dscp, rule.matches.family) {
+            (Some(dscp), Family::Ipv4) => format!("ip dscp set {} ", dscp),
+            (Some(dscp), Family::Ipv6) => format!("ip6 dscp set {} ", dscp),
+            (None, _) => String::new(),
+        };
+
+        let limit = match rule.action.verdict {
+            Verdict::LimitBytes(rate) => Some(format!("{} bytes/second", rate)),
+            Verdict::LimitPackets(rate) => Some(format!("{}/second", rate)),
+            Verdict::Accept | Verdict::Drop => None,
+        };
+
+        let action = match (rule.action.verdict, limit) {
+            (Verdict::Drop, _) => format!("{} drop", counter(DROP_COUNTER_SUFFIX)),
+            (_, None) => format!("{} {}accept", counter(MATCH_COUNTER_SUFFIX), mark),
+            (_, Some(rate)) => {
+                // A rate-limited rule gets its own chain: every alternative
+                // jumps to it, so they share one limiter, and traffic under
+                // the limit is accepted there instead of falling through to
+                // lower-precedence rules.
+                let matched = counter(MATCH_COUNTER_SUFFIX);
+                let dropped = counter(DROP_COUNTER_SUFFIX);
+                script.push_str(&format!("add chain inet {} {}\n", table, id));
+                script.push_str(&format!(
+                    "add rule inet {} {} limit rate over {} {} drop\n",
+                    table, id, rate, dropped
+                ));
+                script.push_str(&format!("add rule inet {} {} {}accept\n", table, id, mark));
+                objects.chains.insert(id.clone());
+                format!("{} goto {}", matched, id)
+            }
+        };
+
+        for matches in alternatives {
+            script.push_str(&format!(
+                "add rule inet {} {} {} {} comment \"{}\"\n",
+                table, CHAIN_NAME, matches, action, id
+            ));
+        }
+    }
+
+    Ok((script, objects))
+}
+
+/// Render the match part of a rule as nft statements.
 ///
 /// nft ANDs the statements of one rule and has no OR across different
 /// fields, so a FlowSpec rule with alternatives ("source or destination
-/// port", "SYN or RST set") becomes several nft rules, one per alternative.
-fn render(rule: &Rule) -> Result<Vec<String>, NftError> {
+/// port", "SYN or RST set") yields several statement lists, one per
+/// alternative; each becomes its own nft rule.
+fn render_matches(rule: &Rule) -> Result<Vec<String>, NftError> {
     let m = &rule.matches;
     let (l3, nfproto, icmp) = match m.family {
         Family::Ipv4 => ("ip", "ipv4", "icmp"),
@@ -259,39 +338,7 @@ fn render(rule: &Rule) -> Result<Vec<String>, NftError> {
         alternatives = product(alternatives, options)?;
     }
 
-    let mark = match rule.action.dscp {
-        Some(dscp) => format!(" {} dscp set {}", l3, dscp),
-        None => String::new(),
-    };
-    // The first counter counts matched packets; for rate limits the second
-    // one, after `limit rate over`, counts what was dropped
-    let action = match rule.action.verdict {
-        Verdict::Accept => format!("counter{} accept", mark),
-        Verdict::Drop => "counter drop".to_string(),
-        Verdict::LimitBytes(rate) => format!(
-            "counter{} limit rate over {} bytes/second counter drop",
-            mark, rate
-        ),
-        Verdict::LimitPackets(rate) => {
-            format!("counter{} limit rate over {}/second counter drop", mark, rate)
-        }
-    };
-
-    let is_limit = matches!(
-        rule.action.verdict,
-        Verdict::LimitBytes(_) | Verdict::LimitPackets(_)
-    );
-    if is_limit && alternatives.len() > 1 {
-        // Each nft rule would get its own limiter, multiplying the rate
-        return Err(NftError::Unsupported(
-            "rate limit on a rule that needs several nft rules".to_string(),
-        ));
-    }
-
-    Ok(alternatives
-        .into_iter()
-        .map(|matches| format!("{} {}", matches, action))
-        .collect())
+    Ok(alternatives)
 }
 
 /// Combine every existing alternative with every option
@@ -416,6 +463,7 @@ mod tests {
     use crate::bgp::Afi;
 
     const DISCARD: [u8; 8] = [0x80, 0x06, 0, 0, 0, 0, 0, 0];
+    const MARK_46: [u8; 8] = [0x80, 0x09, 0, 0, 0, 0, 0, 46];
 
     fn rate_bytes(rate: f32) -> Vec<u8> {
         let mut c = vec![0x80, 0x06, 0, 0];
@@ -423,36 +471,50 @@ mod tests {
         c
     }
 
-    /// Compile wire-format NLRI components and render them
-    fn nft(afi: Afi, components: &[u8], communities: &[u8]) -> Result<Vec<String>, NftError> {
+    /// Compile wire-format NLRI components into a rule
+    fn rule(afi: Afi, components: &[u8], communities: &[u8]) -> Rule {
         let mut nlri = vec![components.len() as u8];
         nlri.extend_from_slice(components);
         let (nlri, _) = FlowSpecNlri::parse(&nlri, afi).unwrap();
-        render(&Rule::compile(&nlri, communities).unwrap())
+        Rule::compile(&nlri, communities).unwrap()
     }
 
-    fn nft4(components: &[u8], communities: &[u8]) -> Vec<String> {
-        nft(Afi::Ipv4, components, communities).unwrap()
+    fn nft(afi: Afi, components: &[u8]) -> Result<Vec<String>, NftError> {
+        render_matches(&rule(afi, components, &DISCARD))
     }
 
-    fn nft6(components: &[u8], communities: &[u8]) -> Vec<String> {
-        nft(Afi::Ipv6, components, communities).unwrap()
+    fn nft4(components: &[u8]) -> Vec<String> {
+        nft(Afi::Ipv4, components).unwrap()
+    }
+
+    fn nft6(components: &[u8]) -> Vec<String> {
+        nft(Afi::Ipv6, components).unwrap()
+    }
+
+    /// Script for a ruleset, with rule ids replaced by A, B, ... in order
+    fn ruleset(rules: &[Rule]) -> (Vec<String>, Objects) {
+        let (script, objects) = render_ruleset("t", rules).unwrap();
+        let mut script = script;
+        for (i, rule) in rules.iter().enumerate() {
+            let letter = ((b'A' + i as u8) as char).to_string();
+            script = script.replace(&rule.id.to_string(), &letter);
+        }
+        (script.lines().map(str::to_string).collect(), objects)
     }
 
     #[test]
-    fn test_destination_port_drop() {
+    fn test_destination_port() {
         assert_eq!(
-            nft4(&[0x05, 0x81, 0x50], &DISCARD),
-            ["meta nfproto ipv4 meta l4proto { 6, 17 } th dport 80 counter drop"]
+            nft4(&[0x05, 0x81, 0x50]),
+            ["meta nfproto ipv4 meta l4proto { 6, 17 } th dport 80"]
         );
     }
 
     #[test]
-    fn test_prefix_and_no_action_accepts() {
-        // dest 192.168.1.0/24, no action community: default is accept
+    fn test_prefix() {
         assert_eq!(
-            nft4(&[0x01, 0x18, 0xC0, 0xA8, 0x01], &[]),
-            ["meta nfproto ipv4 ip daddr 192.168.1.0/24 counter accept"]
+            nft4(&[0x01, 0x18, 0xC0, 0xA8, 0x01]),
+            ["meta nfproto ipv4 ip daddr 192.168.1.0/24"]
         );
     }
 
@@ -460,8 +522,8 @@ mod tests {
     fn test_port_range_uses_and_bit() {
         // dport >=1024 AND <=65535
         assert_eq!(
-            nft4(&[0x05, 0x13, 0x04, 0x00, 0xd5, 0xff, 0xff], &DISCARD),
-            ["meta nfproto ipv4 meta l4proto { 6, 17 } th dport 1024-65535 counter drop"]
+            nft4(&[0x05, 0x13, 0x04, 0x00, 0xd5, 0xff, 0xff]),
+            ["meta nfproto ipv4 meta l4proto { 6, 17 } th dport 1024-65535"]
         );
     }
 
@@ -469,19 +531,19 @@ mod tests {
     fn test_protocol_not_equal_is_kept() {
         // dest 10.0.0.0/24, protocol != 6
         assert_eq!(
-            nft4(&[0x01, 0x18, 0x0a, 0x00, 0x00, 0x03, 0x86, 0x06], &DISCARD),
-            ["meta nfproto ipv4 ip daddr 10.0.0.0/24 meta l4proto { 0-5, 7-255 } counter drop"]
+            nft4(&[0x01, 0x18, 0x0a, 0x00, 0x00, 0x03, 0x86, 0x06]),
+            ["meta nfproto ipv4 ip daddr 10.0.0.0/24 meta l4proto { 0-5, 7-255 }"]
         );
     }
 
     #[test]
-    fn test_any_port_expands_to_two_rules() {
+    fn test_any_port_expands_to_two_alternatives() {
         // port =53: destination OR source
         assert_eq!(
-            nft4(&[0x04, 0x81, 0x35], &DISCARD),
+            nft4(&[0x04, 0x81, 0x35]),
             [
-                "meta nfproto ipv4 meta l4proto { 6, 17 } th dport 53 counter drop",
-                "meta nfproto ipv4 meta l4proto { 6, 17 } th sport 53 counter drop",
+                "meta nfproto ipv4 meta l4proto { 6, 17 } th dport 53",
+                "meta nfproto ipv4 meta l4proto { 6, 17 } th sport 53",
             ]
         );
     }
@@ -490,148 +552,205 @@ mod tests {
     fn test_tcp_flags() {
         // match bit: SYN and ACK both set
         assert_eq!(
-            nft4(&[0x09, 0x81, 0x12], &DISCARD),
-            ["meta nfproto ipv4 meta l4proto 6 tcp flags & 0x12 == 0x12 counter drop"]
+            nft4(&[0x09, 0x81, 0x12]),
+            ["meta nfproto ipv4 meta l4proto 6 tcp flags & 0x12 == 0x12"]
         );
         // SYN set AND ACK clear
         assert_eq!(
-            nft4(&[0x09, 0x01, 0x02, 0xc2, 0x10], &DISCARD),
-            ["meta nfproto ipv4 meta l4proto 6 tcp flags & 0x12 == 0x02 counter drop"]
+            nft4(&[0x09, 0x01, 0x02, 0xc2, 0x10]),
+            ["meta nfproto ipv4 meta l4proto 6 tcp flags & 0x12 == 0x02"]
         );
-        // no match bit: SYN or RST set -> one rule each
-        assert_eq!(nft4(&[0x09, 0x80, 0x06], &DISCARD).len(), 2);
+        // no match bit: SYN or RST set -> one alternative each
+        assert_eq!(nft4(&[0x09, 0x80, 0x06]).len(), 2);
     }
 
     #[test]
     fn test_protocol_constraints_are_merged() {
         // protocol =6 with a port: one l4proto statement, not two
         assert_eq!(
-            nft4(&[0x03, 0x81, 0x06, 0x05, 0x81, 0x50], &DISCARD),
-            ["meta nfproto ipv4 meta l4proto 6 th dport 80 counter drop"]
+            nft4(&[0x03, 0x81, 0x06, 0x05, 0x81, 0x50]),
+            ["meta nfproto ipv4 meta l4proto 6 th dport 80"]
         );
         // port with TCP flags: TCP only (nft rejects "{ tcp, udp }" here)
         assert_eq!(
-            nft4(&[0x05, 0x81, 0x50, 0x09, 0x81, 0x02], &DISCARD),
-            ["meta nfproto ipv4 meta l4proto 6 th dport 80 tcp flags & 0x02 == 0x02 counter drop"]
+            nft4(&[0x05, 0x81, 0x50, 0x09, 0x81, 0x02]),
+            ["meta nfproto ipv4 meta l4proto 6 th dport 80 tcp flags & 0x02 == 0x02"]
         );
         // protocol =17 with TCP flags, or =6 with an ICMP type, never matches
-        assert!(nft(Afi::Ipv4, &[0x03, 0x81, 0x11, 0x09, 0x81, 0x02], &DISCARD).is_err());
-        assert!(nft(Afi::Ipv4, &[0x03, 0x81, 0x06, 0x07, 0x81, 0x08], &DISCARD).is_err());
+        assert!(nft(Afi::Ipv4, &[0x03, 0x81, 0x11, 0x09, 0x81, 0x02]).is_err());
+        assert!(nft(Afi::Ipv4, &[0x03, 0x81, 0x06, 0x07, 0x81, 0x08]).is_err());
         // ICMP type alone needs no l4proto statement
-        assert_eq!(
-            nft4(&[0x07, 0x81, 0x08], &DISCARD),
-            ["meta nfproto ipv4 icmp type 8 counter drop"]
-        );
+        assert_eq!(nft4(&[0x07, 0x81, 0x08]), ["meta nfproto ipv4 icmp type 8"]);
     }
 
     #[test]
     fn test_fragment_v4() {
         // is-fragment
         assert_eq!(
-            nft4(&[0x0c, 0x81, 0x02], &DISCARD),
-            ["meta nfproto ipv4 ip frag-off & 0x1fff != 0 counter drop"]
+            nft4(&[0x0c, 0x81, 0x02]),
+            ["meta nfproto ipv4 ip frag-off & 0x1fff != 0"]
         );
-        // first-fragment and last-fragment are no longer ignored
+        // first-fragment and last-fragment
         assert_eq!(
-            nft4(&[0x0c, 0x81, 0x04], &DISCARD),
-            ["meta nfproto ipv4 ip frag-off & 0x3fff == 0x2000 counter drop"]
+            nft4(&[0x0c, 0x81, 0x04]),
+            ["meta nfproto ipv4 ip frag-off & 0x3fff == 0x2000"]
         );
         assert_eq!(
-            nft4(&[0x0c, 0x81, 0x08], &DISCARD),
-            ["meta nfproto ipv4 ip frag-off & 0x1fff != 0 ip frag-off & 0x2000 == 0 counter drop"]
+            nft4(&[0x0c, 0x81, 0x08]),
+            ["meta nfproto ipv4 ip frag-off & 0x1fff != 0 ip frag-off & 0x2000 == 0"]
         );
         // not last-fragment cannot be expressed: refuse rather than broaden
         assert!(matches!(
-            nft(Afi::Ipv4, &[0x0c, 0x82, 0x08], &DISCARD),
+            nft(Afi::Ipv4, &[0x0c, 0x82, 0x08]),
             Err(NftError::Unsupported(_))
         ));
     }
 
     #[test]
-    fn test_rate_limit_and_mark() {
-        assert_eq!(
-            nft4(&[0x01, 0x20, 10, 0, 0, 1], &rate_bytes(1000.0)),
-            ["meta nfproto ipv4 ip daddr 10.0.0.1/32 counter limit rate over 1000 bytes/second counter drop"]
-        );
-        // A rate below 1 byte/s is not rounded down to the invalid "over 0"
-        assert!(nft4(&[0x01, 0x20, 10, 0, 0, 1], &rate_bytes(0.5))[0]
-            .contains("limit rate over 1 bytes/second"));
-
-        let mark = [0x80, 0x09, 0, 0, 0, 0, 0, 46];
-        assert_eq!(
-            nft4(&[0x01, 0x20, 10, 0, 0, 1], &mark),
-            ["meta nfproto ipv4 ip daddr 10.0.0.1/32 counter ip dscp set 46 accept"]
-        );
-    }
-
-    #[test]
-    fn test_packet_rate_limit() {
-        let mut c = vec![0x80, 0x0c, 0, 0];
-        c.extend_from_slice(&50.0f32.to_be_bytes());
-        assert!(nft4(&[0x03, 0x81, 0x11], &c)[0].ends_with("limit rate over 50/second counter drop"));
-    }
-
-    #[test]
-    fn test_rate_limit_with_alternatives_is_refused() {
-        assert!(matches!(
-            nft(Afi::Ipv4, &[0x04, 0x81, 0x35], &rate_bytes(1000.0)),
-            Err(NftError::Unsupported(_))
-        ));
-    }
-
-    #[test]
-    fn test_ipv6_rule() {
+    fn test_ipv6_matches() {
         // dest 2001:db8::/32, next-header =58, icmp-type =128
         assert_eq!(
-            nft6(
-                &[0x01, 0x20, 0x00, 0x20, 0x01, 0x0d, 0xb8, 0x03, 0x81, 0x3a, 0x07, 0x81, 0x80],
-                &DISCARD
-            ),
-            ["meta nfproto ipv6 ip6 daddr 2001:db8::/32 icmpv6 type 128 counter drop"]
+            nft6(&[0x01, 0x20, 0x00, 0x20, 0x01, 0x0d, 0xb8, 0x03, 0x81, 0x3a, 0x07, 0x81, 0x80]),
+            ["meta nfproto ipv6 ip6 daddr 2001:db8::/32 icmpv6 type 128"]
         );
-    }
-
-    #[test]
-    fn test_ipv6_prefix_offset_flow_label_and_mark() {
-        // source bits 64..104, flow-label =0x12345, mark dscp 10
-        let mark = [0x80, 0x09, 0, 0, 0, 0, 0, 10];
+        // source bits 64..104, flow-label =0x12345
         assert_eq!(
-            nft6(
-                &[
-                    0x02, 0x68, 0x40, 0x12, 0x34, 0x56, 0x78, 0x9a, 0x0d, 0xa1, 0x00, 0x01, 0x23,
-                    0x45
-                ],
-                &mark
-            ),
-            ["meta nfproto ipv6 ip6 saddr & ::ffff:ffff:ff00:0 == ::1234:5678:9a00:0 ip6 flowlabel 74565 counter ip6 dscp set 10 accept"]
+            nft6(&[
+                0x02, 0x68, 0x40, 0x12, 0x34, 0x56, 0x78, 0x9a, 0x0d, 0xa1, 0x00, 0x01, 0x23, 0x45
+            ]),
+            ["meta nfproto ipv6 ip6 saddr & ::ffff:ffff:ff00:0 == ::1234:5678:9a00:0 ip6 flowlabel 74565"]
         );
-    }
-
-    #[test]
-    fn test_ipv6_fragment() {
         assert_eq!(
-            nft6(&[0x0c, 0x81, 0x04], &DISCARD),
-            ["meta nfproto ipv6 frag frag-off 0 frag more-fragments 1 counter drop"]
+            nft6(&[0x0c, 0x81, 0x04]),
+            ["meta nfproto ipv6 frag frag-off 0 frag more-fragments 1"]
         );
         // "not a fragment" would need "no fragment header OR offset 0"
         assert!(matches!(
-            nft(Afi::Ipv6, &[0x0c, 0x82, 0x02], &DISCARD),
+            nft(Afi::Ipv6, &[0x0c, 0x82, 0x02]),
             Err(NftError::Unsupported(_))
         ));
     }
 
     #[test]
-    fn test_commands_carry_rule_id() {
-        let (nlri, _) = FlowSpecNlri::parse(&[0x03, 0x04, 0x81, 0x35], Afi::Ipv4).unwrap();
-        let rule = Rule::compile(&nlri, &DISCARD).unwrap();
-        let backend = Nftables::new();
-        let commands = backend.commands_for_rule(&rule).unwrap();
-        // Both alternatives share the id, so removal finds them all
-        assert_eq!(commands.len(), 2);
-        for command in &commands {
-            assert!(command.starts_with("add rule inet flowspec filter "));
-            assert!(command.ends_with(&format!("comment \"{}\"", rule.id)));
-        }
-        assert!(backend.command_for_remove(&rule).contains(&rule.id.to_string()));
+    fn test_ruleset_drop_and_accept() {
+        let (script, objects) = ruleset(&[
+            rule(Afi::Ipv4, &[0x05, 0x81, 0x50], &DISCARD),
+            // No action community: accept
+            rule(Afi::Ipv4, &[0x01, 0x20, 10, 0, 0, 1], &[]),
+            rule(Afi::Ipv6, &[0x03, 0x81, 0x3a], &MARK_46),
+        ]);
+        assert_eq!(
+            script,
+            [
+                "add counter inet t A_d",
+                "add rule inet t filter meta nfproto ipv4 meta l4proto { 6, 17 } th dport 80 counter name \"A_d\" drop comment \"A\"",
+                "add counter inet t B_m",
+                "add rule inet t filter meta nfproto ipv4 ip daddr 10.0.0.1/32 counter name \"B_m\" accept comment \"B\"",
+                "add counter inet t C_m",
+                "add rule inet t filter meta nfproto ipv6 meta l4proto 58 counter name \"C_m\" ip6 dscp set 46 accept comment \"C\"",
+            ]
+        );
+        assert!(objects.chains.is_empty());
+        assert_eq!(objects.counters.len(), 3);
+    }
+
+    #[test]
+    fn test_ruleset_rate_limit_uses_own_chain() {
+        // any-port 53 (two alternatives), 1000 bytes/s, mark 46
+        let mut communities = rate_bytes(1000.0);
+        communities.extend_from_slice(&MARK_46);
+        let (script, objects) = ruleset(&[rule(Afi::Ipv4, &[0x04, 0x81, 0x35], &communities)]);
+        assert_eq!(
+            script,
+            [
+                "add counter inet t A_m",
+                "add counter inet t A_d",
+                "add chain inet t A",
+                // One limiter shared by both alternatives; under the limit
+                // the packet is marked and accepted
+                "add rule inet t A limit rate over 1000 bytes/second counter name \"A_d\" drop",
+                "add rule inet t A ip dscp set 46 accept",
+                "add rule inet t filter meta nfproto ipv4 meta l4proto { 6, 17 } th dport 53 counter name \"A_m\" goto A comment \"A\"",
+                "add rule inet t filter meta nfproto ipv4 meta l4proto { 6, 17 } th sport 53 counter name \"A_m\" goto A comment \"A\"",
+            ]
+        );
+        assert_eq!(objects.chains.len(), 1);
+    }
+
+    #[test]
+    fn test_ruleset_rate_units() {
+        // A rate below 1 byte/s is not rounded down to the invalid "over 0"
+        let (script, _) = ruleset(&[rule(Afi::Ipv4, &[0x03, 0x81, 0x11], &rate_bytes(0.5))]);
+        assert!(script[3].contains("limit rate over 1 bytes/second"));
+
+        let mut packets = vec![0x80, 0x0c, 0, 0];
+        packets.extend_from_slice(&50.0f32.to_be_bytes());
+        let (script, _) = ruleset(&[rule(Afi::Ipv4, &[0x03, 0x81, 0x11], &packets)]);
+        assert!(script[3].contains("limit rate over 50/second"));
+    }
+
+    #[test]
+    fn test_ruleset_keeps_rule_order() {
+        let first = rule(Afi::Ipv4, &[0x01, 0x20, 10, 0, 0, 1], &[]);
+        let second = rule(Afi::Ipv4, &[0x01, 0x08, 10], &DISCARD);
+        let (script, _) = ruleset(&[first, second]);
+        let rules: Vec<_> = script.iter().filter(|l| l.contains(" filter ")).collect();
+        assert!(rules[0].contains("10.0.0.1/32") && rules[1].contains("10.0.0.0/8"));
+    }
+
+    #[test]
+    fn test_transaction_from_unknown_state_recreates_table() {
+        let objects = Objects::default();
+        assert_eq!(
+            transaction("t", "BODY\n", &objects, None),
+            "add table inet t\n\
+             delete table inet t\n\
+             add table inet t\n\
+             add chain inet t filter { type filter hook forward priority -10; policy accept; }\n\
+             BODY\n"
+        );
+    }
+
+    #[test]
+    fn test_transaction_keeps_table_and_deletes_stale_objects() {
+        let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect();
+        let previous = Objects {
+            chains: set(&["old", "kept"]),
+            counters: set(&["old_m", "old_d", "kept_m"]),
+        };
+        let current = Objects {
+            chains: set(&["kept"]),
+            counters: set(&["kept_m", "new_d"]),
+        };
+        assert_eq!(
+            transaction("t", "BODY\n", &current, Some(&previous)),
+            "add table inet t\n\
+             flush table inet t\n\
+             delete chain inet t old\n\
+             delete counter inet t old_d\n\
+             delete counter inet t old_m\n\
+             BODY\n"
+        );
+    }
+
+    #[test]
+    fn test_dry_run_commit_tracks_state() {
+        let mut backend = Nftables::new(true);
+        let a = rule(Afi::Ipv4, &[0x05, 0x81, 0x50], &DISCARD);
+        assert!(backend.check(&a).is_ok());
+        backend.commit(std::slice::from_ref(&a)).unwrap();
+        assert_eq!(backend.committed.as_ref().unwrap().counters.len(), 1);
+        backend.commit(&[]).unwrap();
+        assert_eq!(backend.committed, Some(Objects::default()));
+    }
+
+    #[test]
+    fn test_check_rejects_inexpressible_rule() {
+        let backend = Nftables::new(true);
+        let not_last_fragment = rule(Afi::Ipv4, &[0x0c, 0x82, 0x08], &DISCARD);
+        assert!(matches!(
+            backend.check(&not_last_fragment),
+            Err(NftError::Unsupported(_))
+        ));
     }
 }
