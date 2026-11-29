@@ -10,7 +10,8 @@
 // The file has no #include on purpose: it needs nothing but clang to build,
 // so the kernel definitions it relies on (all stable ABI) are spelled out.
 //
-// Layouts shared with src/backend/xdp.rs: fs_rule, fs_stats, fs_bucket.
+// Layouts shared with src/backend/xdp.rs: fs_rule, fs_stats, fs_bucket,
+// fs_sample.
 
 typedef unsigned char __u8;
 typedef unsigned short __u16;
@@ -48,10 +49,19 @@ enum {
 	BPF_MAP_TYPE_HASH = 1,
 	BPF_MAP_TYPE_ARRAY = 2,
 	BPF_MAP_TYPE_PERCPU_HASH = 5,
+	BPF_MAP_TYPE_PERCPU_ARRAY = 6,
+	BPF_MAP_TYPE_LRU_HASH = 9,
+	BPF_MAP_TYPE_RINGBUF = 27,
 };
 
 static void *(*bpf_map_lookup_elem)(void *map, const void *key) = (void *)1;
+static long (*bpf_map_update_elem)(void *map, const void *key,
+				   const void *value, __u64 flags) = (void *)2;
 static __u64 (*bpf_ktime_get_ns)(void) = (void *)5;
+// Linux 5.8+
+static void *(*bpf_ringbuf_reserve)(void *ringbuf, __u64 size,
+				    __u64 flags) = (void *)131;
+static void (*bpf_ringbuf_submit)(void *data, __u64 flags) = (void *)132;
 // Linux 5.17+
 static long (*bpf_loop)(__u32 nr_loops, void *callback_fn, void *callback_ctx,
 			__u64 flags) = (void *)181;
@@ -184,7 +194,8 @@ struct fs_rule {
 	__u8 n_tcp;
 	__u8 n_frag;
 	__u8 non_terminal; // T bit: go on to the following rules
-	__u8 pad[6];
+	__u8 pad[2];
+	__u32 sample_rate; // S bit: samples per second to report; 0 for none
 	__u32 dst[4];
 	__u32 dst_mask[4];
 	__u32 src[4];
@@ -216,6 +227,30 @@ struct fs_bucket {
 	__u64 last_ns;
 	__u64 tokens;
 };
+
+// One sampled packet, as sent to user space: the rule that matched it and
+// the fields the program extracted (see struct pkt)
+struct fs_sample {
+	__u64 id;
+	__u32 src[4];
+	__u32 dst[4];
+	__u32 len;
+	__u16 sport;
+	__u16 dport;
+	__u16 tcp_flags;
+	__u8 family;
+	__u8 proto;
+	__u8 dscp;
+	__u8 frag;
+	__u8 has_proto;
+	__u8 has_ports;
+	__u8 has_tcp;
+	__u8 has_icmp;
+	__u8 icmp_type;
+	__u8 icmp_code;
+	__u8 pad[4];
+};
+_Static_assert(sizeof(struct fs_sample) == 64, "fs_sample layout");
 
 // Everything that describes a ruleset exists twice, in two "banks". User
 // space fills the bank the program is not reading and then switches
@@ -334,6 +369,23 @@ struct {
 	__type(value, struct fs_bucket);
 } buckets SEC(".maps");
 
+// Sample limiters, by rule id. The program creates an entry the first time
+// a sampled rule matches, and the least recently used ones make room, so
+// user space has nothing to maintain here.
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 2 * FS_MAX_RULES);
+	__type(key, __u64);
+	__type(value, struct fs_bucket);
+} samplers SEC(".maps");
+
+// Sampled packets on their way to user space (struct fs_sample). When user
+// space falls behind, samples are lost, not packets delayed.
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, 256 * 1024);
+} samples SEC(".maps");
+
 // --- packet fields -----------------------------------------------------------
 
 struct pkt {
@@ -356,6 +408,31 @@ struct pkt {
 	__u8 icmp_code;
 };
 
+// What the rules applied to a packet decided, collected while they are
+// scanned and acted on afterwards.
+//
+// It lives in a map, not on the stack with the rest of the scan state, for
+// the verifier's sake. The verifier tracks the constants written to the
+// stack, and with the sampling fields there the kernel rejected the program
+// as too large to verify (over a million instructions checked). What is
+// read from a map is just a number to the verifier.
+struct fs_result {
+	__u64 sample_id;   // the rule to report the packet as a sample of...
+	__u32 sample_rate; // ...at up to this many per second; 0 for no sample
+	__u8 drop;
+	__u8 set_dscp;
+	__u8 dscp;
+	__u8 pad;
+};
+
+// One per CPU: a packet is handled start to finish on one CPU
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct fs_result);
+} result SEC(".maps");
+
 // One candidate list being read: the next slot it offers, and where the
 // following ones are
 struct cursor {
@@ -372,10 +449,7 @@ struct scan {
 	__u32 run_first;  // ...starting at this one
 	struct cursor indexed;
 	struct cursor wild;
-	// Result, collected over every rule applied to the packet
-	__u8 drop;
-	__u8 set_dscp;
-	__u8 dscp;
+	struct fs_result *res;
 };
 
 static __always_inline int in_ranges(const struct fs_range *r, __u8 n, __u32 v)
@@ -490,17 +564,13 @@ static __always_inline void cursor_open(struct cursor *c, __u32 base,
 	cursor_advance(c);
 }
 
-// Returns 1 if the token bucket of rule `id` admits a packet of `cost`.
-// Updates are not atomic across CPUs; under contention the enforced rate is
-// approximate, which is acceptable for a mitigation limiter.
-static __always_inline int bucket_admits(__u64 id, __u64 rate, __u64 burst,
-					 __u64 cost)
+// Returns 1 if the token bucket `b` has `cost` tokens to give, and takes
+// them. Updates are not atomic across CPUs; under contention the enforced
+// rate is approximate, which is acceptable for a mitigation limiter.
+static __always_inline int bucket_take(struct fs_bucket *b, __u64 rate,
+				       __u64 burst, __u64 cost)
 {
-	struct fs_bucket *b = bpf_map_lookup_elem(&buckets, &id);
 	__u64 now, elapsed_us, add, tokens;
-
-	if (!b)
-		return 1; // no limiter state: fail open
 
 	now = bpf_ktime_get_ns();
 	elapsed_us = (now - b->last_ns) / 1000;
@@ -528,8 +598,62 @@ static __always_inline int bucket_admits(__u64 id, __u64 rate, __u64 burst,
 	return 1;
 }
 
+// Returns 1 if the rate limiter of rule `id` admits a packet of `cost`
+static __always_inline int bucket_admits(__u64 id, __u64 rate, __u64 burst,
+					 __u64 cost)
+{
+	struct fs_bucket *b = bpf_map_lookup_elem(&buckets, &id);
+
+	if (!b)
+		return 1; // no limiter state: fail open
+	return bucket_take(b, rate, burst, cost);
+}
+
+// Report the packet to user space as a sample of rule `id`, unless the rule
+// has had its `rate` samples for this second
+static __always_inline void sample_packet(__u64 id, __u64 rate,
+					  const struct pkt *p)
+{
+	struct fs_bucket *b = bpf_map_lookup_elem(&samplers, &id);
+
+	if (b) {
+		if (!bucket_take(b, rate, rate, 1))
+			return;
+	} else {
+		// First sample of this rule: it takes one token of a full bucket
+		struct fs_bucket fresh = {
+			.last_ns = bpf_ktime_get_ns(),
+			.tokens = rate - 1,
+		};
+		bpf_map_update_elem(&samplers, &id, &fresh, 0);
+	}
+
+	struct fs_sample *e = bpf_ringbuf_reserve(&samples, sizeof(*e), 0);
+	if (!e)
+		return; // the buffer is full
+	e->id = id;
+	__builtin_memcpy(e->src, p->src, sizeof(e->src));
+	__builtin_memcpy(e->dst, p->dst, sizeof(e->dst));
+	e->len = p->len;
+	e->sport = p->sport;
+	e->dport = p->dport;
+	e->tcp_flags = p->tcp_flags;
+	e->family = p->family;
+	e->proto = p->proto;
+	e->dscp = p->dscp;
+	e->frag = p->frag;
+	e->has_proto = p->has_proto;
+	e->has_ports = p->has_ports;
+	e->has_tcp = p->has_tcp;
+	e->has_icmp = p->has_icmp;
+	e->icmp_type = p->icmp_type;
+	e->icmp_code = p->icmp_code;
+	__builtin_memset(e->pad, 0, sizeof(e->pad));
+	bpf_ringbuf_submit(e, 0);
+}
+
 // Test the rule in `slot` and, if it matches, apply it: count it, charge
-// its rate limiter, note its DSCP marking. Returns what a bpf_loop callback
+// its rate limiter, note its DSCP marking and whether to sample it. Returns what a bpf_loop callback
 // returns: 1 to stop scanning, 0 to go on.
 //
 // Scanning stops at a matching rule unless the rule has the T bit, in which
@@ -563,13 +687,23 @@ static __always_inline long try_slot(struct scan *s, __u32 slot)
 		}
 	}
 
+	// Sampling is of what the rule matched, dropped or not. The sample is
+	// sent once the scan is over: doing it here would have the verifier
+	// walk that code for every way a rule can match. A packet that goes
+	// through several sampled rules is reported for the first.
+	struct fs_result *res = s->res;
+	if (r->sample_rate && !res->sample_rate) {
+		res->sample_rate = r->sample_rate;
+		res->sample_id = id;
+	}
+
 	if (drop) {
-		s->drop = 1;
+		res->drop = 1;
 		return 1;
 	}
 	if (r->set_dscp) {
-		s->set_dscp = 1;
-		s->dscp = r->dscp;
+		res->set_dscp = 1;
+		res->dscp = r->dscp;
 	}
 	return r->non_terminal ? 0 : 1;
 }
@@ -834,12 +968,22 @@ int flowspec(struct xdp_md *ctx)
 			    indexed_count);
 		cursor_open(&s.wild, cand_base, wild_start, wild_count);
 	}
+	struct fs_result *res = bpf_map_lookup_elem(&result, &zero);
+	if (!res)
+		return XDP_PASS;
+	res->sample_rate = 0;
+	res->drop = 0;
+	res->set_dscp = 0;
+	s.res = res;
+
 	// Each iteration consumes one candidate; a rule is in one list only
 	bpf_loop(indexed_count + wild_count, scan_rule, &s, 0);
-	if (s.drop)
+	if (res->sample_rate)
+		sample_packet(res->sample_id, res->sample_rate, p);
+	if (res->drop)
 		return XDP_DROP;
 
-	if (s.set_dscp) {
+	if (res->set_dscp) {
 		// Packet pointers must be re-derived after helper calls
 		data = (void *)(long)ctx->data;
 		data_end = (void *)(long)ctx->data_end;
@@ -853,7 +997,7 @@ int flowspec(struct xdp_md *ctx)
 
 			// Incremental checksum update (RFC 1624) for the
 			// 16-bit word holding version/IHL and TOS
-			__u8 tos = (ip->tos & 0x03) | (s.dscp << 2);
+			__u8 tos = (ip->tos & 0x03) | (res->dscp << 2);
 			__u32 old_word = ((__u32)ip->ver_ihl << 8) | ip->tos;
 			__u32 new_word = ((__u32)ip->ver_ihl << 8) | tos;
 			__u32 sum = (~ntohs(ip->check) & 0xffff) +
@@ -869,7 +1013,7 @@ int flowspec(struct xdp_md *ctx)
 
 			// Traffic class is bits 4..11; DSCP its top six bits
 			__u32 vtf = ntohl(ip6->ver_tc_flow);
-			vtf = (vtf & ~(0x3fu << 22)) | ((__u32)s.dscp << 22);
+			vtf = (vtf & ~(0x3fu << 22)) | ((__u32)res->dscp << 22);
 			ip6->ver_tc_flow = ntohl(vtf);
 		}
 	}

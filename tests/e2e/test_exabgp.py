@@ -128,6 +128,17 @@ class RulesFromPeer(ExaBGPTest):
             ("meta nfproto ipv4 ip daddr 10.2.0.0/24", "drop"),
         ])
 
+    def test_sample_action_bit(self):
+        self.session()
+        self.exabgp.announce("destination 10.2.0.2/32", "discard; action sample")
+        self.exabgp.announce("destination 10.2.0.3/32", "mark 46; action sample-terminal")
+        self.exabgp.announce("destination 10.2.0.4/32", "discard")
+        self.daemon.wait_rules([
+            ("meta nfproto ipv4 ip daddr 10.2.0.2/32", "sample 10/second drop"),
+            ("meta nfproto ipv4 ip daddr 10.2.0.3/32", "sample 10/second ip dscp set 46 continue"),
+            ("meta nfproto ipv4 ip daddr 10.2.0.4/32", "drop"),
+        ])
+
     def test_redirect_is_not_installed(self):
         self.session()
         self.exabgp.announce("destination 10.7.7.0/24", "redirect 65500:12345")
@@ -222,6 +233,20 @@ class RulesToPeer(ExaBGPTest):
         received = wait_for(lambda: self.exabgp.received().get(nlri), "the rule")
         communities = sorted(c["string"] for c in received["extended-community"])
         self.assertEqual(communities, ["action terminal", "mark 46"])
+
+    def test_sample_bit_is_sent(self):
+        self.session()
+        self.daemon.command("announce flowspec destination 198.51.100.0/24 then discard sample")
+        self.daemon.command("announce flowspec destination 198.51.101.0/24 then sample continue")
+        received = wait_for(lambda: len(self.exabgp.received()) == 2 and self.exabgp.received(), "two rules")
+        communities = {
+            nlri: sorted(c["string"] for c in route["extended-community"])
+            for nlri, route in received.items()
+        }
+        self.assertEqual(communities, {
+            "flow destination-ipv4 198.51.100.0/24": ["action sample", "rate-limit:0"],
+            "flow destination-ipv4 198.51.101.0/24": ["action sample-terminal"],
+        })
 
     def test_end_of_rib_is_sent_for_both_families(self):
         self.session()

@@ -119,6 +119,10 @@ class Process:
             return handle.read()
 
 
+# The statement that samples a rule's packets, capturing its limiter
+SAMPLE = r'limit name "(\S+)" log prefix "fs_[0-9a-f]{16}" group \d+ snaplen \d+'
+
+
 class Flowspecd:
     """flowspecd in dry-run mode, listening for the peer on loopback."""
 
@@ -170,7 +174,9 @@ class Flowspecd:
         what happens to matching packets. The action is `drop`, `accept`,
         `ip dscp set N accept`, or `limit <rate>` optionally followed by
         what is done under the limit. An action ending in `continue`
-        belongs to a rule that does not stop evaluation (the T bit).
+        belongs to a rule that does not stop evaluation (the T bit), and
+        one starting with `sample <n>/second` to a rule whose packets are
+        sampled at up to that rate (the S bit).
         """
         last = self.process.stdout().split(self.TRANSACTION)[-1]
         commands = [
@@ -183,6 +189,11 @@ class Flowspecd:
             found = re.fullmatch(r"add limit inet flowspec (\S+) \{ rate over (.+) \}", command)
             if found:
                 limits[found.group(1)] = found.group(2)
+            found = re.fullmatch(
+                r"add limit inet flowspec (\S+) \{ rate (\d+/second) burst \d+ packets \}", command
+            )
+            if found:
+                limits[found.group(1)] = found.group(2)
             found = re.fullmatch(r"add rule inet flowspec (\S+) (.+)", command)
             if found:
                 chains.setdefault(found.group(1), []).append(found.group(2))
@@ -191,6 +202,7 @@ class Flowspecd:
             """Action statements without the bookkeeping: counters go, and a
             named limiter that drops becomes `limit <rate>`."""
             text = re.sub(r'counter name "\S+"', "", text)
+            text = re.sub(SAMPLE, lambda found: "sample " + limits[found.group(1)], text)
             text = re.sub(
                 r'limit name "(\S+)"\s+drop', lambda found: "limit " + limits[found.group(1)], text
             )
@@ -203,8 +215,21 @@ class Flowspecd:
             return (action + " continue").strip()
 
         rules = []
+        sampled = None  # the match and rate of a sampling rule just seen
         for body in chains.get("filter", []):
             body = re.sub(r' comment "\S+"$', "", body)
+
+            # Sampling is a rule of its own, ahead of the one that acts on
+            # the same packets
+            found = re.fullmatch("(.+?) " + SAMPLE, body)
+            if found:
+                sampled = (found.group(1), "sample " + limits[found.group(2)] + " ")
+                continue
+            prefix = ""
+            if sampled:
+                if not body.startswith(sampled[0] + " "):
+                    raise AssertionError("sampling rule without its rule: " + sampled[0])
+                prefix, sampled = sampled[1], None
 
             # A rule that does not stop evaluation and has alternatives:
             # they are in a chain of their own, each going to the actions
@@ -227,7 +252,7 @@ class Flowspecd:
             if goto:
                 action = chain(goto.group(1))
                 bare = re.fullmatch(r"(limit \S+(?: bytes/second)?) accept", action)
-                rules.append((match, bare.group(1) if bare else action))
+                rules.append((match, prefix + (bare.group(1) if bare else action)))
                 continue
 
             # Written in the main chain: without a verdict at the end,
@@ -235,7 +260,7 @@ class Flowspecd:
             action = statements(rest)
             if action != "drop" and not action.endswith("accept"):
                 action = continuing(action)
-            rules.append((match, action))
+            rules.append((match, prefix + action))
         return rules
 
     def wait_ruleset(self, expected, what=None, timeout=15.0):

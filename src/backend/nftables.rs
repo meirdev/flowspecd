@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+use log::warn;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -10,7 +11,9 @@ use crate::rule::{
     FRAG_IS_FRAGMENT, FRAG_LAST_FRAGMENT,
 };
 
-use super::{Backend, BackendError, RuleStats, StatsSource};
+use crate::sample::Sampling;
+
+use super::{nflog, Backend, BackendError, RuleStats, StatsSource};
 
 const TABLE_NAME: &str = "flowspec";
 /// Scratch table name used to validate a rule with `nft --check`
@@ -27,6 +30,8 @@ const DROP_COUNTER_SUFFIX: &str = "_d";
 /// A rate-limited rule also owns the limiter `<rule id>_l`. As a named
 /// object its token bucket carries over when the ruleset is replaced.
 const LIMIT_SUFFIX: &str = "_l";
+/// A sampled rule owns the limiter `<rule id>_s`, which caps its samples
+const SAMPLE_LIMIT_SUFFIX: &str = "_s";
 /// Chain holding the alternatives of a rule that must act once per packet
 const ALTERNATIVES_SUFFIX: &str = "_alt";
 
@@ -68,13 +73,24 @@ pub struct Nftables {
     /// table's content is unknown (startup, or a failed commit) and the next
     /// commit rebuilds it from scratch.
     committed: Option<Objects>,
+    /// `None`: rules asking for sampling are installed without it
+    sampling: Option<Sampling>,
 }
 
 impl Nftables {
-    pub fn new(dry_run: bool) -> Self {
+    /// With `sampling`, the packets of sampled rules are logged to its
+    /// NFLOG group, and this process listens there and reports them.
+    pub fn new(dry_run: bool, mut sampling: Option<Sampling>) -> Self {
+        if let (Some(config), false) = (sampling, dry_run) {
+            if let Err(e) = nflog::start(config.nflog_group) {
+                warn!("Sampling is off: {}", e);
+                sampling = None;
+            }
+        }
         Self {
             dry_run,
             committed: None,
+            sampling,
         }
     }
 
@@ -110,7 +126,7 @@ impl Nftables {
 
 impl Nftables {
     fn check_rule(&self, rule: &Rule) -> Result<(), NftError> {
-        let (body, _) = render_ruleset(CHECK_TABLE_NAME, std::slice::from_ref(rule))?;
+        let (body, _) = render_ruleset(CHECK_TABLE_NAME, std::slice::from_ref(rule), self.sampling)?;
         if self.dry_run {
             return Ok(());
         }
@@ -127,7 +143,7 @@ impl Nftables {
     }
 
     fn commit_rules(&mut self, rules: &[Rule]) -> Result<(), NftError> {
-        let (body, objects) = render_ruleset(TABLE_NAME, rules)?;
+        let (body, objects) = render_ruleset(TABLE_NAME, rules, self.sampling)?;
         let script = transaction(TABLE_NAME, &body, &objects, self.committed.as_ref());
 
         if self.dry_run {
@@ -279,13 +295,44 @@ fn transaction(table: &str, body: &str, objects: &Objects, previous: Option<&Obj
 
 /// Render `rules`, in evaluation order, as nft commands for `table`, and
 /// list the named objects those commands create.
-fn render_ruleset(table: &str, rules: &[Rule]) -> Result<(String, Objects), NftError> {
+///
+/// With `sampling`, a rule that asks for it (the S bit) gets a statement
+/// that logs its packets to the NFLOG group, behind a limiter that lets
+/// through the configured number per second. An nft rule stops at a
+/// limiter that is over its rate, so the statement is a rule of its own,
+/// placed where every packet the FlowSpec rule matches passes it exactly
+/// once.
+fn render_ruleset(
+    table: &str,
+    rules: &[Rule],
+    sampling: Option<Sampling>,
+) -> Result<(String, Objects), NftError> {
     let mut script = String::new();
     let mut objects = Objects::default();
 
     for rule in rules {
         let id = rule.id.to_string();
         let alternatives = render_matches(rule)?;
+
+        let sample = match sampling {
+            Some(config) if rule.action.sample => {
+                let name = format!("{}{}", id, SAMPLE_LIMIT_SUFFIX);
+                let rate = format!("{r}/second burst {r} packets", r = config.rate);
+                script.push_str(&format!(
+                    "add limit inet {} {} {{ rate {} }}\n",
+                    table, name, rate
+                ));
+                objects.limits.insert(name.clone(), rate);
+                Some(format!(
+                    "limit name \"{}\" log prefix \"{}\" group {} snaplen {}",
+                    name,
+                    id,
+                    config.nflog_group,
+                    nflog::SNAPLEN
+                ))
+            }
+            _ => None,
+        };
 
         let mut counter = |suffix: &str| {
             let name = format!("{}{}", id, suffix);
@@ -325,6 +372,12 @@ fn render_ruleset(table: &str, rules: &[Rule]) -> Result<(String, Objects), NftE
             let statements = statements.trim_end();
 
             if let [matches] = alternatives.as_slice() {
+                if let Some(sample) = &sample {
+                    script.push_str(&format!(
+                        "add rule inet {} {} {} {}\n",
+                        table, CHAIN_NAME, matches, sample
+                    ));
+                }
                 script.push_str(&format!(
                     "add rule inet {} {} {} {} comment \"{}\"\n",
                     table, CHAIN_NAME, matches, statements, id
@@ -338,6 +391,9 @@ fn render_ruleset(table: &str, rules: &[Rule]) -> Result<(String, Objects), NftE
                 // evaluation resumes after the `jump` in the main chain.
                 let alternatives_chain = format!("{}{}", id, ALTERNATIVES_SUFFIX);
                 script.push_str(&format!("add chain inet {} {}\n", table, id));
+                if let Some(sample) = &sample {
+                    script.push_str(&format!("add rule inet {} {} {}\n", table, id, sample));
+                }
                 script.push_str(&format!("add rule inet {} {} {}\n", table, id, statements));
                 script.push_str(&format!("add chain inet {} {}\n", table, alternatives_chain));
                 for matches in &alternatives {
@@ -384,6 +440,14 @@ fn render_ruleset(table: &str, rules: &[Rule]) -> Result<(String, Objects), NftE
         };
 
         for matches in alternatives {
+            // A packet stops at the first alternative it matches, so it is
+            // sampled once
+            if let Some(sample) = &sample {
+                script.push_str(&format!(
+                    "add rule inet {} {} {} {}\n",
+                    table, CHAIN_NAME, matches, sample
+                ));
+            }
             script.push_str(&format!(
                 "add rule inet {} {} {} {} comment \"{}\"\n",
                 table, CHAIN_NAME, matches, action, id
@@ -719,7 +783,7 @@ mod tests {
 
     /// Script for a ruleset, with rule ids replaced by A, B, ... in order
     fn ruleset(rules: &[Rule]) -> (Vec<String>, Objects) {
-        let (script, objects) = render_ruleset("t", rules).unwrap();
+        let (script, objects) = render_ruleset("t", rules, None).unwrap();
         let mut script = script;
         for (i, rule) in rules.iter().enumerate() {
             let letter = ((b'A' + i as u8) as char).to_string();
@@ -997,6 +1061,141 @@ mod tests {
         assert_eq!(objects.chains.len(), 2);
     }
 
+    const SAMPLING: Option<Sampling> = Some(Sampling {
+        rate: 10,
+        nflog_group: 77,
+    });
+    /// traffic-action with the S bit, and with S and T
+    const SAMPLE: [u8; 8] = [0x80, 0x07, 0, 0, 0, 0, 0, 0x02];
+    const SAMPLE_CONTINUE: [u8; 8] = [0x80, 0x07, 0, 0, 0, 0, 0, 0x03];
+    /// The statement that samples rule A
+    const SAMPLE_A: &str = "limit name \"A_s\" log prefix \"A\" group 77 snaplen 128";
+
+    /// Like `ruleset`, with sampling configured
+    fn sampled_ruleset(rules: &[Rule]) -> (Vec<String>, Objects) {
+        let (script, objects) = render_ruleset("t", rules, SAMPLING).unwrap();
+        let mut script = script;
+        for (i, rule) in rules.iter().enumerate() {
+            let letter = ((b'A' + i as u8) as char).to_string();
+            script = script.replace(&rule.id.to_string(), &letter);
+        }
+        (script.lines().map(str::to_string).collect(), objects)
+    }
+
+    #[test]
+    fn test_ruleset_sampled_rules() {
+        let dport = [0x05, 0x81, 0x50];
+        let communities = [&DISCARD[..], &SAMPLE].concat();
+        let rules = [
+            rule(Afi::Ipv4, &dport, &communities),
+            rule(Afi::Ipv4, &[0x05, 0x81, 0x51], &DISCARD),
+        ];
+        let (script, objects) = sampled_ruleset(&rules);
+        let matches = "meta nfproto ipv4 meta l4proto { 6, 17 } th dport 80";
+        assert_eq!(
+            script,
+            [
+                // The sample limiter lets through, where a rate limiter
+                // matches what is over
+                "add limit inet t A_s { rate 10/second burst 10 packets }".to_string(),
+                "add counter inet t A_d".to_string(),
+                // Sampling comes first: the rule after it ends evaluation
+                format!("add rule inet t filter {} {}", matches, SAMPLE_A),
+                format!("add rule inet t filter {} counter name \"A_d\" drop comment \"A\"", matches),
+                // A rule without the S bit is as it always was
+                "add counter inet t B_d".to_string(),
+                "add rule inet t filter meta nfproto ipv4 meta l4proto { 6, 17 } th dport 81 \
+                 counter name \"B_d\" drop comment \"B\""
+                    .to_string(),
+            ]
+        );
+        // The limiter is tracked, so it is deleted with its rule
+        assert_eq!(objects.limits.keys().count(), 1);
+
+        // Without sampling configured the S bit changes nothing
+        let (plain, objects) = ruleset(&rules[..1]);
+        assert_eq!(
+            plain,
+            [
+                "add counter inet t A_d".to_string(),
+                format!("add rule inet t filter {} counter name \"A_d\" drop comment \"A\"", matches),
+            ]
+        );
+        assert!(objects.limits.is_empty());
+    }
+
+    #[test]
+    fn test_ruleset_sampled_rule_shapes() {
+        let port = [0x04, 0x81, 0x35];
+        let dport = "meta nfproto ipv4 meta l4proto { 6, 17 } th dport 53";
+        let sport = "meta nfproto ipv4 meta l4proto { 6, 17 } th sport 53";
+
+        // Alternatives: a packet stops at the first it matches, where it
+        // is sampled
+        let (script, _) = sampled_ruleset(&[rule(Afi::Ipv4, &port, &SAMPLE)]);
+        assert_eq!(
+            script[2..],
+            [
+                format!("add rule inet t filter {} {}", dport, SAMPLE_A),
+                format!("add rule inet t filter {} counter name \"A_m\" accept comment \"A\"", dport),
+                format!("add rule inet t filter {} {}", sport, SAMPLE_A),
+                format!("add rule inet t filter {} counter name \"A_m\" accept comment \"A\"", sport),
+            ]
+        );
+
+        // Rate limited: sampled before the limiter decides
+        let communities = [&rate_bytes(1000.0)[..], &SAMPLE].concat();
+        let (script, objects) = sampled_ruleset(&[rule(Afi::Ipv4, &[0x05, 0x81, 0x50], &communities)]);
+        let matches = "meta nfproto ipv4 meta l4proto { 6, 17 } th dport 80";
+        assert_eq!(script[7], format!("add rule inet t filter {} {}", matches, SAMPLE_A));
+        assert_eq!(
+            script[8],
+            format!("add rule inet t filter {} counter name \"A_m\" goto A comment \"A\"", matches)
+        );
+        assert_eq!(objects.limits.len(), 2);
+
+        // Evaluation goes on: no verdict after either rule
+        let (script, _) = sampled_ruleset(&[rule(Afi::Ipv4, &[0x05, 0x81, 0x50], &SAMPLE_CONTINUE)]);
+        assert_eq!(
+            script[2..],
+            [
+                format!("add rule inet t filter {} {}", matches, SAMPLE_A),
+                format!("add rule inet t filter {} counter name \"A_m\" comment \"A\"", matches),
+            ]
+        );
+
+        // The same with alternatives: sampled once, in the chain that
+        // acts once
+        let (script, _) = sampled_ruleset(&[rule(Afi::Ipv4, &port, &SAMPLE_CONTINUE)]);
+        assert_eq!(
+            script[2..5],
+            [
+                "add chain inet t A".to_string(),
+                format!("add rule inet t A {}", SAMPLE_A),
+                "add rule inet t A counter name \"A_m\"".to_string(),
+            ]
+        );
+        assert!(script[5..].iter().all(|line| !line.contains("log")));
+    }
+
+    #[test]
+    fn test_transaction_replaces_sample_limiter_when_the_rate_changes() {
+        let rules = [rule(Afi::Ipv4, &[0x05, 0x81, 0x50], &[&DISCARD[..], &SAMPLE].concat())];
+        let (_, before) = render_ruleset("t", &rules, SAMPLING).unwrap();
+        let faster = Some(Sampling {
+            rate: 50,
+            nflog_group: 77,
+        });
+        let (body, after) = render_ruleset("t", &rules, faster).unwrap();
+        let limiter = format!("{}_s", rules[0].id);
+
+        let script = transaction("t", &body, &after, Some(&before));
+        assert!(script.contains(&format!("delete limit inet t {}\n", limiter)));
+        // Unchanged, it is kept, with the allowance it has left
+        let script = transaction("t", &body, &after, Some(&after));
+        assert!(!script.contains("delete limit"));
+    }
+
     #[test]
     fn test_ruleset_rate_units() {
         // A rate below 1 byte/s is not rounded down to the invalid "over 0"
@@ -1066,7 +1265,7 @@ mod tests {
 
     #[test]
     fn test_dry_run_commit_tracks_state() {
-        let mut backend = Nftables::new(true);
+        let mut backend = Nftables::new(true, None);
         let a = rule(Afi::Ipv4, &[0x05, 0x81, 0x50], &DISCARD);
         assert!(backend.check_rule(&a).is_ok());
         backend.commit_rules(std::slice::from_ref(&a)).unwrap();
@@ -1077,7 +1276,7 @@ mod tests {
 
     #[test]
     fn test_check_rejects_inexpressible_rule() {
-        let backend = Nftables::new(true);
+        let backend = Nftables::new(true, None);
         // A flag bit above the low 8 that nft's `tcp flags` covers
         let high_flag_bit = rule(Afi::Ipv4, &[0x09, 0x91, 0x01, 0x00], &DISCARD);
         assert!(matches!(

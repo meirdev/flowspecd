@@ -8,7 +8,7 @@
 //! ```
 //!
 //! After `then` come one or more actions: `discard`, `accept`, `continue`,
-//! `rate-limit <bytes/s>`, `mark <dscp>`, `redirect <asn>:<value>`.
+//! `sample`, `rate-limit <bytes/s>`, `mark <dscp>`, `redirect <asn>:<value>`.
 //!
 //! `refresh` asks the peer to send its FlowSpec routes again.
 //!
@@ -633,15 +633,20 @@ fn parse_prefix(s: &str) -> Result<Prefix, ParseError> {
 /// discard               drop matching traffic (a rate of zero)
 /// accept                accept and stop evaluating further rules
 /// continue              go on to the rules that follow (sets the T bit)
+/// sample                report a sample of the matching packets (the S bit)
 /// rate-limit <bytes/s>  drop what exceeds the rate
 /// mark <dscp>           rewrite the DSCP field
 /// redirect <asn>:<n>    route-target redirect
 /// ```
 ///
-/// for example `then mark 46 continue` or `then rate-limit 8000 mark 10`.
+/// for example `then mark 46 continue`, `then rate-limit 8000 mark 10` or
+/// `then discard sample`.
 fn parse_actions(mut tokens: &[&str]) -> Result<Vec<TrafficAction>, ParseError> {
     let mut actions = Vec::new();
-    let mut traffic_action: Option<&str> = None;
+    // Where the traffic-action community is in `actions`, and what set it
+    let mut traffic_action: Option<usize> = None;
+    let mut terminal: Option<&str> = None;
+    let mut sample = false;
 
     while let Some((&keyword, rest)) = tokens.split_first() {
         // The value of keywords that take one
@@ -657,21 +662,33 @@ fn parse_actions(mut tokens: &[&str]) -> Result<Vec<TrafficAction>, ParseError> 
                 as_number: 0,
                 rate: 0.0,
             }),
-            // Both are the traffic-action community, differing in the T
-            // bit: clear stops evaluation at this rule, set lets the rules
-            // that follow apply too (RFC 8955 Section 7.3)
-            "accept" | "continue" => {
-                if let Some(earlier) = traffic_action.replace(keyword) {
+            // All three are the traffic-action community, of which a rule
+            // carries one: `continue` sets its T bit, so the rules that
+            // follow apply too, and `sample` sets its S bit (RFC 8955
+            // Section 7.3)
+            "accept" | "continue" | "sample" => {
+                if keyword == "sample" {
+                    if std::mem::replace(&mut sample, true) {
+                        return Err(ParseError::InvalidAction("sample given twice".to_string()));
+                    }
+                } else if let Some(earlier) = terminal.replace(keyword) {
                     return Err(ParseError::InvalidAction(format!(
                         "{} and {} cannot be combined",
                         earlier, keyword
                     )));
                 }
-                actions.push(TrafficAction::Action {
+                let community = TrafficAction::Action {
                     _reserved: 0,
-                    sample: false,
-                    non_terminal: keyword == "continue",
-                });
+                    sample,
+                    non_terminal: terminal == Some("continue"),
+                };
+                match traffic_action {
+                    Some(index) => actions[index] = community,
+                    None => {
+                        traffic_action = Some(actions.len());
+                        actions.push(community);
+                    }
+                }
             }
             "rate-limit" => {
                 let text = value()?;
@@ -1134,6 +1151,26 @@ mod tests {
             actions("continue").unwrap()[..],
             [TrafficAction::Action { non_terminal: true, .. }]
         ));
+
+        // The S bit shares that community with the T bit
+        assert!(matches!(
+            actions("discard sample").unwrap()[..],
+            [
+                TrafficAction::RateBytes { .. },
+                TrafficAction::Action { sample: true, non_terminal: false, .. }
+            ]
+        ));
+        for text in ["sample continue", "continue sample"] {
+            assert!(matches!(
+                actions(text).unwrap()[..],
+                [TrafficAction::Action { sample: true, non_terminal: true, .. }]
+            ));
+        }
+        assert!(matches!(
+            actions("accept").unwrap()[..],
+            [TrafficAction::Action { sample: false, non_terminal: false, .. }]
+        ));
+        assert!(actions("sample sample").is_err());
 
         let limited = actions("rate-limit 8000 mark 10").unwrap();
         assert!(matches!(limited[0], TrafficAction::RateBytes { rate, .. } if rate == 8000.0));
