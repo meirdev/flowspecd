@@ -408,6 +408,26 @@ impl Harness {
         Self { backend }
     }
 
+    /// Sample rules that ask for it, at up to `rate` packets per second
+    fn sampling(rate: u32) -> Self {
+        let mut harness = Self::new();
+        harness.backend.sample_rate = rate;
+        harness
+    }
+
+    /// Take the samples the program has reported so far: the rule, and the
+    /// packet as it would be logged
+    fn samples(&mut self) -> Vec<(RuleId, String)> {
+        let kernel_state = self.backend.kernel.as_mut().expect("program is loaded");
+        let ring = kernel_state.samples.as_mut().expect("nothing else reads the samples");
+        let mut out = Vec::new();
+        while let Some(record) = ring.next() {
+            let (rule, sample) = FsSample::from_bytes(&record).expect("a whole record").decode();
+            out.push((rule, sample.to_string()));
+        }
+        out
+    }
+
     fn install(&mut self, rules: &[Rule]) {
         self.backend.commit(rules).expect("commit");
     }
@@ -1103,6 +1123,116 @@ fn rate_limiter_state_survives_unrelated_commits() {
     let faster = Rule::compile(&nlri, &packet_rate(5.0)).unwrap();
     h.install(std::slice::from_ref(&faster));
     assert_eq!(h.verdict(&tcp4()), XDP_PASS);
+}
+
+#[test]
+#[ignore = "needs root: run with `make test-xdp`"]
+fn sampled_rules_report_their_packets() {
+    let mut h = Harness::sampling(100);
+    let dropped = rule("destination 10.2.0.2/32 then discard sample");
+    let accepted = rule("destination 2001:db8:2::/48 then sample");
+    let silent = rule("destination 10.2.0.3/32 then discard");
+    h.install(&[dropped.clone(), accepted.clone(), silent]);
+
+    // The sample describes the packet, whatever the rule does with it
+    assert_eq!(h.verdict(&tcp4().with(|k| k.tcp_flags = SYN | ACK)), XDP_DROP);
+    assert_eq!(
+        h.samples(),
+        [(dropped.id, "10.1.0.2:40000 > 10.2.0.2:80 tcp flags SA len 72 dscp 0".to_string())]
+    );
+
+    assert_eq!(h.verdict(&tcp6().with(|k| (k.proto, k.dscp) = (UDP, 46))), XDP_PASS);
+    assert_eq!(h.verdict(&tcp6().with(|k| k.proto = ICMPV6)), XDP_PASS);
+    assert_eq!(
+        h.samples(),
+        [
+            (
+                accepted.id,
+                "[2001:db8:1::2]:40000 > [2001:db8:2::2]:80 udp len 80 dscp 46".to_string()
+            ),
+            (
+                accepted.id,
+                "2001:db8:1::2 > 2001:db8:2::2 icmpv6 type 128 code 0 len 80 dscp 0".to_string()
+            ),
+        ]
+    );
+
+    // A later fragment has no transport header to report
+    let fragment = tcp4().with(|k| (k.proto, k.frag) = (UDP, Frag::Last));
+    h.verdict(&fragment);
+    let samples = h.samples();
+    assert_eq!(samples.len(), 1);
+    assert!(
+        samples[0].1.starts_with("10.1.0.2 > 10.2.0.2 udp len ")
+            && samples[0].1.ends_with(" fragment"),
+        "{}",
+        samples[0].1
+    );
+
+    // Rules without the S bit, and packets no rule matches, report nothing
+    assert_eq!(h.verdict(&v4("10.1.0.2", "10.2.0.3")), XDP_DROP);
+    assert_eq!(h.verdict(&v4("10.1.0.2", "10.2.0.4")), XDP_PASS);
+    assert_eq!(h.samples(), []);
+}
+
+#[test]
+#[ignore = "needs root: run with `make test-xdp`"]
+fn samples_are_capped_per_rule() {
+    let mut h = Harness::sampling(3);
+    let first = rule("destination 10.2.0.2/32 then discard sample");
+    let second = rule("destination 10.2.0.3/32 then discard sample");
+    h.install(&[first.clone(), second.clone()]);
+
+    let count = |samples: &[(RuleId, String)], rule: &Rule| {
+        samples.iter().filter(|(id, _)| *id == rule.id).count()
+    };
+
+    // Three a second each, however many packets there are; every packet
+    // is still counted and dropped
+    for _ in 0..50 {
+        assert_eq!(h.verdict(&tcp4()), XDP_DROP);
+    }
+    assert_eq!(h.verdict(&v4("10.1.0.2", "10.2.0.3")), XDP_DROP);
+    let samples = h.samples();
+    assert_eq!((count(&samples, &first), count(&samples, &second)), (3, 1));
+    assert_eq!(h.stats(&first).unwrap().matched_packets, 50);
+
+    // The allowance comes back with time, and survives a commit
+    h.install(&[second.clone(), first.clone()]);
+    h.verdict(&tcp4());
+    assert_eq!(h.samples(), []);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    for _ in 0..50 {
+        h.verdict(&tcp4());
+    }
+    assert_eq!(count(&h.samples(), &first), 3);
+}
+
+#[test]
+#[ignore = "needs root: run with `make test-xdp`"]
+fn sampling_follows_the_t_bit_and_the_configuration() {
+    // A packet that goes through two sampled rules is reported once, for
+    // the first
+    let mut h = Harness::sampling(100);
+    let marked = rule("destination 10.2.0.0/24 then mark 10 sample continue");
+    let dropped = rule("destination 10.2.0.2/32 destination-port =80 then discard sample");
+    let unsampled = rule("destination 10.2.0.0/16 then mark 12 continue");
+    h.install(&[unsampled, marked.clone(), dropped.clone()]);
+    assert_eq!(h.verdict(&tcp4()), XDP_DROP);
+    let rules: Vec<RuleId> = h.samples().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(rules, [marked.id]);
+    // Where only the second one matches, it is the one reported
+    assert_eq!(h.verdict(&v4("10.1.0.2", "10.3.0.2")), XDP_PASS);
+    h.install(&[dropped.clone()]);
+    assert_eq!(h.verdict(&tcp4()), XDP_DROP);
+    let rules: Vec<RuleId> = h.samples().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(rules, [dropped.id]);
+
+    // With sampling off, the S bit changes nothing
+    let mut h = Harness::new();
+    h.install(&[dropped.clone()]);
+    assert_eq!(h.verdict(&tcp4()), XDP_DROP);
+    assert_eq!(h.samples(), []);
 }
 
 #[test]

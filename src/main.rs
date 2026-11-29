@@ -4,6 +4,7 @@ mod graceful;
 mod metrics;
 mod rib;
 mod rule;
+mod sample;
 
 use log::{debug, error, info, warn};
 use backend::nftables::Nftables;
@@ -20,6 +21,7 @@ use clap::Parser;
 use graceful::Retention;
 use rib::Rib;
 use rule::Rule;
+use sample::Sampling;
 use std::error::Error;
 use std::time::Duration;
 
@@ -108,6 +110,17 @@ struct Args {
     /// kept, in seconds, whatever Restart Time the peer advertised
     #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u64).range(0..=31_536_000))]
     stale_time: u64,
+
+    /// Sampling: the most packets per second reported in the log for one
+    /// rule that asks for sampling (the S bit of the traffic-action
+    /// community). 0 turns sampling off.
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(0..=10_000))]
+    sample_rate: u32,
+
+    /// Sampling with the nftables backend: the NFLOG group the sampled
+    /// packets are logged to. No other program may be listening on it.
+    #[arg(long, default_value_t = 8955)]
+    sample_nflog_group: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -125,9 +138,13 @@ enum XdpModeArg {
 
 /// Create the backend chosen on the command line
 fn create_backend(args: &Args) -> Result<Box<dyn Backend>, Box<dyn Error>> {
+    let sampling = (args.sample_rate > 0).then_some(Sampling {
+        rate: args.sample_rate,
+        nflog_group: args.sample_nflog_group,
+    });
     match args.backend {
-        BackendKind::Nftables => Ok(Box::new(Nftables::new(args.dry_run))),
-        BackendKind::Xdp if args.dry_run => Ok(Box::new(XdpBackend::dry_run())),
+        BackendKind::Nftables => Ok(Box::new(Nftables::new(args.dry_run, sampling))),
+        BackendKind::Xdp if args.dry_run => Ok(Box::new(XdpBackend::dry_run(sampling))),
         BackendKind::Xdp => {
             if args.xdp_interfaces.is_empty() {
                 return Err("--backend xdp needs at least one --xdp-interface".into());
@@ -137,7 +154,7 @@ fn create_backend(args: &Args) -> Result<Box<dyn Backend>, Box<dyn Error>> {
                 XdpModeArg::Skb => aya::programs::XdpMode::Skb,
                 XdpModeArg::Driver => aya::programs::XdpMode::Driver,
             };
-            let backend = XdpBackend::attach(&args.xdp_interfaces, mode).map_err(|e| {
+            let backend = XdpBackend::attach(&args.xdp_interfaces, mode, sampling).map_err(|e| {
                 format!("{} (XDP needs root, or CAP_BPF and CAP_NET_ADMIN)", e)
             })?;
             Ok(Box::new(backend))

@@ -141,6 +141,49 @@ class RulesFromPeer(GoBGPTest):
             (base + "th sport 53", "ip dscp set 46 continue"),
         ])
 
+    def test_sample_action_bit(self):
+        self.session("--sample-rate", "25")
+        # The S bit, on its own and with the T bit; the rule's other
+        # actions are unaffected
+        self.gobgp.add(V4, "match destination 10.2.0.2/32 then discard action sample")
+        self.gobgp.add(V4, "match destination 10.2.0.3/32 then action sample-terminal")
+        self.gobgp.add(V4, "match destination 10.2.0.4/32 then rate-limit 8000 action sample")
+        self.gobgp.add(V4, "match destination 10.2.0.5/32 then discard")
+        self.gobgp.add(V6, "match destination 2001:db8::/32 then action sample")
+        self.daemon.wait_rules([
+            ("meta nfproto ipv4 ip daddr 10.2.0.2/32", "sample 25/second drop"),
+            ("meta nfproto ipv4 ip daddr 10.2.0.3/32", "sample 25/second continue"),
+            ("meta nfproto ipv4 ip daddr 10.2.0.4/32", "sample 25/second limit 8000 bytes/second"),
+            ("meta nfproto ipv4 ip daddr 10.2.0.5/32", "drop"),
+            ("meta nfproto ipv6 ip6 daddr 2001:db8::/32", "sample 25/second accept"),
+        ])
+
+    def test_sampled_rule_with_alternatives(self):
+        self.session()
+        base = "meta nfproto ipv4 ip daddr 10.2.0.2/32 meta l4proto { 6, 17 } "
+        # Each alternative is sampled where it is acted on ...
+        self.gobgp.add(V4, "match destination 10.2.0.2/32 port ==53 then discard action sample")
+        self.daemon.wait_ruleset([
+            (base + "th dport 53", "sample 10/second drop"),
+            (base + "th sport 53", "sample 10/second drop"),
+        ])
+        # ... and a rule that lets evaluation go on samples a packet once,
+        # like it applies its other actions once
+        self.gobgp.add(V4, "match destination 10.2.0.2/32 port ==53 then mark 46 action sample-terminal")
+        self.daemon.wait_ruleset([
+            (base + "th dport 53", "sample 10/second ip dscp set 46 continue"),
+            (base + "th sport 53", "sample 10/second ip dscp set 46 continue"),
+        ])
+
+    def test_sampling_turned_off(self):
+        self.session("--sample-rate", "0")
+        self.gobgp.add(V4, "match destination 10.2.0.2/32 then discard action sample")
+        self.gobgp.add(V4, "match destination 10.2.0.3/32 then action sample-terminal")
+        self.daemon.wait_rules([
+            ("meta nfproto ipv4 ip daddr 10.2.0.2/32", "drop"),
+            ("meta nfproto ipv4 ip daddr 10.2.0.3/32", "continue"),
+        ])
+
     def test_withdraw(self):
         self.session()
         keep = "match destination 10.0.0.0/24 then discard"
@@ -231,6 +274,18 @@ class RulesToPeer(GoBGPTest):
         self.assertNotIn("terminal", limited)
         # accept stops evaluation: the traffic-action community without T
         self.assertNotIn("terminal", attributes["[destination: 198.51.102.0/24]"])
+
+    def test_sample_bit_is_sent(self):
+        self.session()
+        self.daemon.command("announce flowspec destination 198.51.100.0/24 then discard sample")
+        self.daemon.command("announce flowspec destination 198.51.101.0/24 then sample continue")
+        received = wait_for(lambda: len(self.gobgp.received(V4)) == 2 and self.gobgp.received(V4), "two rules")
+        attributes = {nlri: text for nlri, _, text in received}
+        dropped = attributes["[destination: 198.51.100.0/24]"]
+        self.assertIn("discard", dropped)
+        self.assertIn("action: sample", dropped)
+        self.assertNotIn("terminal", dropped)
+        self.assertIn("action: terminal-sample", attributes["[destination: 198.51.101.0/24]"])
 
     def test_rules_given_before_the_session_are_sent(self):
         self.daemon = self.flowspecd()

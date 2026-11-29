@@ -223,6 +223,9 @@ pub struct Action {
     /// evaluation goes on with the rules that follow, whose actions apply
     /// as well. When false, this rule's decision is final.
     pub continues: bool,
+    /// The S bit of the traffic-action community: report a sample of the
+    /// packets this rule matches, whatever it then does with them
+    pub sample: bool,
 }
 
 /// Stable identifier of a rule, derived from its NLRI. The same NLRI gives
@@ -567,7 +570,8 @@ fn compile_action(ext_communities: &[u8]) -> Result<Action, CompileError> {
     let mut bytes_rate = None;
     let mut packets_rate = None;
     let mut dscp = None;
-    let mut continues = None;
+    // The S and T bits of the traffic-action community
+    let mut traffic_action = None;
 
     for chunk in ext_communities.chunks_exact(8) {
         // Communities that are not FlowSpec actions (route targets, ...) fail
@@ -585,10 +589,13 @@ fn compile_action(ext_communities: &[u8]) -> Result<Action, CompileError> {
             TrafficAction::TrafficMarking { dscp: value, .. } => {
                 dscp.get_or_insert(value);
             }
-            // The S bit (sampling) is not implemented. If the community is
-            // given twice, the first one counts.
-            TrafficAction::Action { non_terminal, .. } => {
-                continues.get_or_insert(non_terminal);
+            // If the community is given twice, the first one counts
+            TrafficAction::Action {
+                sample,
+                non_terminal,
+                ..
+            } => {
+                traffic_action.get_or_insert((sample, non_terminal));
             }
             TrafficAction::RedirectAs2 { .. }
             | TrafficAction::RedirectIpv4 { .. }
@@ -611,10 +618,12 @@ fn compile_action(ext_communities: &[u8]) -> Result<Action, CompileError> {
         }
     };
 
+    let (sample, continues) = traffic_action.unwrap_or((false, false));
     Ok(Action {
         verdict,
         dscp,
-        continues: continues.unwrap_or(false),
+        continues,
+        sample,
     })
 }
 
@@ -910,7 +919,10 @@ mod tests {
             rule.action,
             Action {
                 verdict: Verdict::Accept,
-                dscp: None, continues: false }
+                dscp: None,
+                continues: false,
+                sample: false,
+            }
         );
         // A route target is not a FlowSpec action
         let rt = [0x00, 0x02, 0xFD, 0xE9, 0, 0, 0, 100];
@@ -942,7 +954,10 @@ mod tests {
             compile_action(&c).unwrap(),
             Action {
                 verdict: Verdict::LimitBytes(1000),
-                dscp: Some(46), continues: false }
+                dscp: Some(46),
+                continues: false,
+                sample: false,
+            }
         );
     }
 
@@ -966,13 +981,41 @@ mod tests {
             Action {
                 verdict: Verdict::Accept,
                 dscp: Some(46),
-                continues: true
+                continues: true,
+                sample: false,
             }
         );
         // The first traffic-action community counts
         let mut both = stops.to_vec();
         both.extend_from_slice(&continues);
         assert!(!compile_action(&both).unwrap().continues);
+    }
+
+    #[test]
+    fn test_action_s_bit() {
+        let sample = [0x80, 0x07, 0, 0, 0, 0, 0, 0x02];
+        let sample_and_continue = [0x80, 0x07, 0, 0, 0, 0, 0, 0x03];
+        let plain = [0x80, 0x07, 0, 0, 0, 0, 0, 0x00];
+
+        let action = compile_action(&sample).unwrap();
+        assert!(action.sample && !action.continues);
+        let action = compile_action(&sample_and_continue).unwrap();
+        assert!(action.sample && action.continues);
+        assert!(!compile_action(&plain).unwrap().sample);
+        assert!(!compile_action(&DISCARD).unwrap().sample);
+
+        // A sampled rule still does what its other actions say
+        let mut discard = DISCARD.to_vec();
+        discard.extend_from_slice(&sample);
+        assert_eq!(
+            compile_action(&discard).unwrap(),
+            Action {
+                verdict: Verdict::Drop,
+                dscp: None,
+                continues: false,
+                sample: true,
+            }
+        );
     }
 
     #[test]
