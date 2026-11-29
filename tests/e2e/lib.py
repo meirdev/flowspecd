@@ -42,6 +42,20 @@ GOBGPD = find_tool("gobgpd", env_dir="GOBGP_DIR")
 GOBGP = find_tool("gobgp", env_dir="GOBGP_DIR")
 EXABGP = find_tool("exabgp", env_path="EXABGP_BIN")
 
+# Tests for a peer that is not installed are skipped, which is right on a
+# developer's machine and wrong in CI, where it would hide a broken setup.
+if os.environ.get("E2E_REQUIRE_PEERS"):
+    _missing = [
+        name
+        for name, path in (("gobgpd", GOBGPD), ("gobgp", GOBGP), ("exabgp", EXABGP))
+        if not path
+    ]
+    if _missing or not os.access(FLOWSPECD, os.X_OK):
+        raise RuntimeError(
+            "E2E_REQUIRE_PEERS is set but these are missing: %s"
+            % ", ".join(_missing or [FLOWSPECD])
+        )
+
 
 def free_port():
     with socket.socket() as sock:
