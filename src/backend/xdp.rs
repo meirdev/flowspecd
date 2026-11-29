@@ -15,16 +15,20 @@
 
 use std::collections::HashMap;
 use std::ffi::CString;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::{Arc, Mutex};
 
 use aya::maps::lpm_trie::{Key as LpmKey, LpmTrie};
-use aya::maps::{Array, HashMap as BpfHashMap, MapData, PerCpuHashMap, PerCpuValues};
+use aya::maps::{Array, HashMap as BpfHashMap, MapData, PerCpuHashMap, PerCpuValues, RingBuf};
 use aya::programs::{Xdp, XdpMode};
 use aya::{Ebpf, Pod};
 use log::{info, warn};
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use thiserror::Error;
 
 use crate::rule::{AddrMatch, BitMatch, Family, RangeSet, Rule, RuleId, Verdict};
+use crate::sample::{self, Sample, Sampling};
 
 use super::{Backend, BackendError, RuleStats, StatsSource};
 
@@ -105,7 +109,9 @@ struct FsRule {
     n_frag: u8,
     /// T bit: evaluation continues with the following rules
     non_terminal: u8,
-    pad: [u8; 6],
+    pad: [u8; 2],
+    /// S bit: samples per second to report; 0 for none
+    sample_rate: u32,
     /// Network byte order; IPv4 in the first four bytes
     dst: [u8; 16],
     dst_mask: [u8; 16],
@@ -312,7 +318,10 @@ impl Plan {
 }
 
 /// Translate a rule into the form the eBPF program scans
-fn compile(rule: &Rule) -> Result<FsRule, XdpError> {
+///
+/// `sample_rate` is the samples per second reported for a rule that asks
+/// for sampling; with 0 no rule is sampled.
+fn compile(rule: &Rule, sample_rate: u32) -> Result<FsRule, XdpError> {
     let m = &rule.matches;
     let mut out = FsRule {
         id: rule.id.as_u64(),
@@ -362,6 +371,9 @@ fn compile(rule: &Rule) -> Result<FsRule, XdpError> {
         }
     }
     out.non_terminal = rule.action.continues as u8;
+    if rule.action.sample {
+        out.sample_rate = sample_rate;
+    }
     if let Some(dscp) = rule.action.dscp {
         out.set_dscp = 1;
         out.dscp = dscp & 0x3f;
@@ -435,6 +447,100 @@ fn bits(
     Ok(tests.len() as u8)
 }
 
+/// One sampled packet as the program reports it (`struct fs_sample`)
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+struct FsSample {
+    id: u64,
+    /// Network byte order; IPv4 in the first four bytes
+    src: [u8; 16],
+    dst: [u8; 16],
+    len: u32,
+    sport: u16,
+    dport: u16,
+    tcp_flags: u16,
+    family: u8,
+    proto: u8,
+    dscp: u8,
+    frag: u8,
+    has_proto: u8,
+    has_ports: u8,
+    has_tcp: u8,
+    has_icmp: u8,
+    icmp_type: u8,
+    icmp_code: u8,
+    pad: [u8; 4],
+}
+const _: () = assert!(size_of::<FsSample>() == 64);
+
+/// `frag` bit of a packet that is a fragment but not the first
+const FRAG_IS_FRAGMENT: u8 = 0x02;
+/// `frag` bit of a first fragment
+const FRAG_FIRST_FRAGMENT: u8 = 0x04;
+
+impl FsSample {
+    /// Read one record of the `samples` ring buffer
+    fn from_bytes(record: &[u8]) -> Option<Self> {
+        if record.len() < size_of::<Self>() {
+            return None;
+        }
+        // SAFETY: the record is at least as long as the type, which is
+        // plain integers with no invalid bit patterns
+        Some(unsafe { std::ptr::read_unaligned(record.as_ptr().cast()) })
+    }
+
+    /// The rule the packet matched, and the packet
+    fn decode(&self) -> (RuleId, Sample) {
+        let address = |raw: &[u8; 16]| -> IpAddr {
+            if self.family == 4 {
+                Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3]).into()
+            } else {
+                Ipv6Addr::from(*raw).into()
+            }
+        };
+        let sample = Sample {
+            src: address(&self.src),
+            dst: address(&self.dst),
+            protocol: (self.has_proto != 0).then_some(self.proto),
+            ports: (self.has_ports != 0).then_some((self.sport, self.dport)),
+            tcp_flags: (self.has_tcp != 0).then_some(self.tcp_flags),
+            icmp: (self.has_icmp != 0).then_some((self.icmp_type, self.icmp_code)),
+            len: self.len,
+            dscp: self.dscp,
+            fragment: self.frag & (FRAG_IS_FRAGMENT | FRAG_FIRST_FRAGMENT) != 0,
+        };
+        (RuleId::from_u64(self.id), sample)
+    }
+}
+
+/// Report what the program writes to `ring`, on a thread of its own that
+/// lives as long as the process
+fn report_samples(mut ring: RingBuf<MapData>) -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("xdp-samples".to_string())
+        .spawn(move || loop {
+            while let Some(record) = ring.next() {
+                if let Some(event) = FsSample::from_bytes(&record) {
+                    let (rule, sample) = event.decode();
+                    sample::report(&rule.to_string(), &sample);
+                }
+            }
+            // Sleep until the program has written more
+            // SAFETY: the descriptor belongs to `ring`, which outlives this
+            let fd = unsafe { BorrowedFd::borrow_raw(ring.as_raw_fd()) };
+            let mut fds = [PollFd::new(fd, PollFlags::POLLIN)];
+            match poll(&mut fds, PollTimeout::NONE) {
+                Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+                Err(e) => {
+                    warn!("XDP: waiting for samples failed, sampling stops: {}", e);
+                    return;
+                }
+            }
+        })
+        .map(|_| ())
+        .map_err(|e| format!("starting the sample thread: {}", e))
+}
+
 type StatsMap = PerCpuHashMap<MapData, u64, FsStats>;
 
 /// The loaded program and its maps
@@ -449,6 +555,8 @@ struct Kernel {
     /// Shared with the metrics thread
     stats: Arc<Mutex<StatsMap>>,
     buckets: BpfHashMap<MapData, u64, FsBucket>,
+    /// Sampled packets from the program, until a reader takes them over
+    samples: Option<RingBuf<MapData>>,
     /// The bank (0 or 1) the program reads now
     live_bank: u32,
     /// Index entries currently in the map for each bank
@@ -469,16 +577,26 @@ struct TestOutcome {
 pub struct XdpBackend {
     /// `None` in dry-run mode: rules are compiled and reported, not loaded
     kernel: Option<Kernel>,
+    /// Samples per second reported for a sampled rule; 0 ignores the S bit
+    sample_rate: u32,
 }
 
 impl XdpBackend {
     /// A backend that validates rules but touches nothing
-    pub fn dry_run() -> Self {
-        Self { kernel: None }
+    pub fn dry_run(sampling: Option<Sampling>) -> Self {
+        Self {
+            kernel: None,
+            sample_rate: sampling.map_or(0, |s| s.rate),
+        }
     }
 
-    /// Load the program and attach it to every interface in `interfaces`
-    pub fn attach(interfaces: &[String], mode: XdpMode) -> Result<Self, XdpError> {
+    /// Load the program and attach it to every interface in `interfaces`.
+    /// With `sampling`, the packets the program samples are reported.
+    pub fn attach(
+        interfaces: &[String],
+        mode: XdpMode,
+        sampling: Option<Sampling>,
+    ) -> Result<Self, XdpError> {
         if interfaces.is_empty() {
             return Err(XdpError::Kernel(
                 "no interface given to attach to".to_string(),
@@ -496,8 +614,17 @@ impl XdpBackend {
             info!("XDP program attached to {}", name);
         }
 
+        let mut sample_rate = 0;
+        if let (Some(config), Some(ring)) = (sampling, kernel_state.samples.take()) {
+            match report_samples(ring) {
+                Ok(()) => sample_rate = config.rate,
+                Err(e) => warn!("Sampling is off: {}", e),
+            }
+        }
+
         Ok(Self {
             kernel: Some(kernel_state),
+            sample_rate,
         })
     }
 
@@ -506,6 +633,7 @@ impl XdpBackend {
     fn load_detached() -> Result<Self, XdpError> {
         Ok(Self {
             kernel: Some(Kernel::load()?),
+            sample_rate: 0,
         })
     }
 
@@ -539,12 +667,19 @@ impl XdpBackend {
             return Err(XdpError::TooManyRules(rules.len()));
         }
         // Compile everything before touching the kernel
-        let compiled = rules.iter().map(compile).collect::<Result<Vec<_>, _>>()?;
+        let compiled = rules
+            .iter()
+            .map(|rule| compile(rule, self.sample_rate))
+            .collect::<Result<Vec<_>, _>>()?;
 
         let Some(kernel_state) = self.kernel.as_mut() else {
             println!("  [dry-run] xdp: {} rules", compiled.len());
             for rule in &compiled {
-                println!("  [dry-run] xdp: {}", RuleId::from_u64(rule.id));
+                let sampled = match rule.sample_rate {
+                    0 => String::new(),
+                    rate => format!(" sample {}/second", rate),
+                };
+                println!("  [dry-run] xdp: {}{}", RuleId::from_u64(rule.id), sampled);
             }
             return Ok(());
         };
@@ -570,6 +705,7 @@ impl Kernel {
         let active = Array::try_from(take("active")?).map_err(|e| kernel("map active", e))?;
         let stats = PerCpuHashMap::try_from(take("stats")?).map_err(|e| kernel("map stats", e))?;
         let buckets = BpfHashMap::try_from(take("buckets")?).map_err(|e| kernel("map buckets", e))?;
+        let samples = RingBuf::try_from(take("samples")?).map_err(|e| kernel("map samples", e))?;
 
         let mut state = Self {
             ebpf,
@@ -580,6 +716,7 @@ impl Kernel {
             active,
             stats: Arc::new(Mutex::new(stats)),
             buckets,
+            samples: Some(samples),
             live_bank: 0,
             prefix_keys: [Vec::new(), Vec::new()],
             installed: HashMap::new(),
@@ -734,7 +871,7 @@ impl Kernel {
 
 impl Backend for XdpBackend {
     fn check(&self, rule: &Rule) -> Result<(), BackendError> {
-        compile(rule)?;
+        compile(rule, self.sample_rate)?;
         Ok(())
     }
 
@@ -811,7 +948,7 @@ mod tests {
             Afi::Ipv4,
             &[0x01, 0x18, 10, 1, 2, 0x03, 0x81, 0x06, 0x05, 0x13, 0x04, 0x00, 0xd5, 0x07, 0xd0],
             &DISCARD,
-        ))
+        ), 0)
         .unwrap();
 
         assert_eq!((r.family, r.verdict), (4, VERDICT_DROP));
@@ -834,7 +971,7 @@ mod tests {
             Afi::Ipv6,
             &[0x02, 0x68, 0x40, 0x12, 0x34, 0x56, 0x78, 0x9a],
             &DISCARD,
-        ))
+        ), 0)
         .unwrap();
         assert_eq!(r.family, 6);
         assert_eq!(r.has_src, 1);
@@ -851,7 +988,7 @@ mod tests {
             Afi::Ipv4,
             &[0x09, 0x01, 0x02, 0xc2, 0x10, 0x0c, 0x82, 0x08],
             &DISCARD,
-        ))
+        ), 0)
         .unwrap();
         assert_eq!(r.n_tcp, 1);
         assert_eq!(r.tcp[0], FsBits { mask: 0x12, value: 0x02 });
@@ -860,32 +997,32 @@ mod tests {
         assert_eq!(r.frag[0], FsBits { mask: 0x08, value: 0 });
 
         // A flag bit above the low 8, which nftables cannot match
-        let r = compile(&rule(Afi::Ipv4, &[0x09, 0x91, 0x01, 0x00], &DISCARD)).unwrap();
+        let r = compile(&rule(Afi::Ipv4, &[0x09, 0x91, 0x01, 0x00], &DISCARD), 0).unwrap();
         assert_eq!(r.tcp[0], FsBits { mask: 0x100, value: 0x100 });
     }
 
     #[test]
     fn test_actions() {
         let port = [0x05, 0x81, 0x50];
-        let r = compile(&rule(Afi::Ipv4, &port, &[])).unwrap();
+        let r = compile(&rule(Afi::Ipv4, &port, &[]), 0).unwrap();
         assert_eq!((r.verdict, r.set_dscp), (VERDICT_ACCEPT, 0));
 
-        let r = compile(&rule(Afi::Ipv4, &port, &rate(0x06, 125000.0))).unwrap();
+        let r = compile(&rule(Afi::Ipv4, &port, &rate(0x06, 125000.0)), 0).unwrap();
         assert_eq!((r.verdict, r.rate, r.burst), (VERDICT_LIMIT_BYTES, 125000, 125000));
 
         // A slow byte limit still admits whole packets
-        let r = compile(&rule(Afi::Ipv4, &port, &rate(0x06, 300.0))).unwrap();
+        let r = compile(&rule(Afi::Ipv4, &port, &rate(0x06, 300.0)), 0).unwrap();
         assert_eq!((r.rate, r.burst), (300, MIN_BYTE_BURST));
 
-        let r = compile(&rule(Afi::Ipv4, &port, &rate(0x0c, 50.0))).unwrap();
+        let r = compile(&rule(Afi::Ipv4, &port, &rate(0x0c, 50.0)), 0).unwrap();
         assert_eq!((r.verdict, r.rate, r.burst), (VERDICT_LIMIT_PACKETS, 50, 50));
 
         // An absurd rate is clamped rather than overflowing the bucket maths
-        let r = compile(&rule(Afi::Ipv4, &port, &rate(0x06, 1e30))).unwrap();
+        let r = compile(&rule(Afi::Ipv4, &port, &rate(0x06, 1e30)), 0).unwrap();
         assert_eq!(r.rate, MAX_RATE);
 
         let mark = [0x80, 0x09, 0, 0, 0, 0, 0, 46];
-        let r = compile(&rule(Afi::Ipv4, &port, &mark)).unwrap();
+        let r = compile(&rule(Afi::Ipv4, &port, &mark), 0).unwrap();
         assert_eq!((r.verdict, r.set_dscp, r.dscp), (VERDICT_ACCEPT, 1, 46));
     }
 
@@ -894,14 +1031,14 @@ mod tests {
         // dport =1 OR =3 OR =5 OR =7 OR =9: five separate ranges
         let five = [0x05, 0x01, 1, 0x01, 3, 0x01, 5, 0x01, 7, 0x81, 9];
         assert!(matches!(
-            compile(&rule(Afi::Ipv4, &five, &DISCARD)),
+            compile(&rule(Afi::Ipv4, &five, &DISCARD), 0),
             Err(XdpError::Unsupported(_))
         ));
         // Four are fine, and adjacent values merge into one range
         let four = [0x05, 0x01, 1, 0x01, 3, 0x01, 5, 0x81, 7];
-        assert_eq!(compile(&rule(Afi::Ipv4, &four, &DISCARD)).unwrap().n_dport, 4);
+        assert_eq!(compile(&rule(Afi::Ipv4, &four, &DISCARD), 0).unwrap().n_dport, 4);
         let adjacent = [0x05, 0x01, 1, 0x01, 2, 0x01, 3, 0x01, 4, 0x81, 5];
-        let r = compile(&rule(Afi::Ipv4, &adjacent, &DISCARD)).unwrap();
+        let r = compile(&rule(Afi::Ipv4, &adjacent, &DISCARD), 0).unwrap();
         assert_eq!((r.n_dport, r.dport[0]), (1, FsRange { lo: 1, hi: 5 }));
     }
 
@@ -912,7 +1049,7 @@ mod tests {
             .iter()
             .map(|text| {
                 let nlri = parse_command(&format!("announce flowspec {}", text)).unwrap().flowspec;
-                compile(&Rule::compile(&nlri, &DISCARD).unwrap()).unwrap()
+                compile(&Rule::compile(&nlri, &DISCARD).unwrap(), 0).unwrap()
             })
             .collect()
     }
@@ -1070,7 +1207,7 @@ mod tests {
 
     #[test]
     fn test_dry_run_backend() {
-        let mut backend = XdpBackend::dry_run();
+        let mut backend = XdpBackend::dry_run(None);
         let a = rule(Afi::Ipv4, &[0x05, 0x81, 0x50], &DISCARD);
         assert!(backend.check(&a).is_ok());
         assert!(backend.commit(std::slice::from_ref(&a)).is_ok());
