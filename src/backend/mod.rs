@@ -1,3 +1,4 @@
+mod nflog;
 pub mod nftables;
 pub mod xdp;
 

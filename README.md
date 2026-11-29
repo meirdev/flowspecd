@@ -12,6 +12,7 @@ A BGP FlowSpec daemon that receives FlowSpec rules via BGP and enforces them wit
 
 - **BGP**: RFC 4271 session state machine for a single peer, with 4-octet AS numbers (RFC 6793), iBGP or eBGP path attributes, Graceful Restart (RFC 4724, RFC 8538) and Route Refresh (RFC 2918)
 - **FlowSpec support**: IPv4 (RFC 8955) and IPv6 (RFC 8956) FlowSpec
+- **Sampling**: Rules can ask for a sample of the packets they match to be logged
 - **nftables backend**: Enforces the rules in an `inet flowspec` table, replaced atomically on every change and ordered by RFC precedence
 - **XDP backend**: Enforces the same rules in an eBPF program on the receive path of chosen interfaces, before the kernel network stack
 - **Named pipe control**: Inject FlowSpec commands locally via FIFO
@@ -46,6 +47,8 @@ flowspecd --connect 10.0.0.2:179 --my-as 65001 --pipe /tmp/flowspec.pipe
 - `--restart-delay`: Seconds to wait before starting a new session after one ends (default: 5)
 - `--graceful-restart-time`: Graceful Restart: the Restart Time advertised to the peer, in seconds; 0 turns Graceful Restart off (default: 120)
 - `--stale-time`: Graceful Restart: the longest the rules of a lost session are kept, in seconds (default: 180)
+- `--sample-rate`: Sampling: the most packets per second logged for one rule that asks for sampling; 0 turns sampling off (default: 10)
+- `--sample-nflog-group`: Sampling with the nftables backend: the NFLOG group the sampled packets pass through (default: 8955)
 
 ### Lifecycle
 
@@ -140,6 +143,7 @@ After `then` come one or more actions:
 | `discard` | drop matching traffic |
 | `accept` | accept it and stop evaluating further rules |
 | `continue` | go on to the rules that follow (sets the T bit) |
+| `sample` | log a sample of the matching packets (sets the S bit) |
 | `rate-limit <bytes/s>` | drop what exceeds the rate |
 | `mark <dscp>` | rewrite the DSCP field |
 | `redirect <asn>:<value>` | route-target redirect (sent to the peer; not enforced by this daemon) |
@@ -148,6 +152,7 @@ After `then` come one or more actions:
 then discard
 then rate-limit 8000 mark 10
 then mark 46 continue
+then discard sample
 ```
 
 Without `then`, a rule is announced as `discard`.
@@ -166,6 +171,25 @@ announce flowspec destination 10.2.0.0/24 protocol =icmp then discard
 - If no later rule matches, the packet is accepted.
 - Each rule applied counts the packet in its own counters.
 
+### Sampling
+
+A rule received with the S bit of the traffic-action community set (RFC 8955 Section 7.3; `sample` here, `action sample` in GoBGP and ExaBGP) has a sample of the packets it matches written to the daemon's log, one line per packet:
+
+```
+[2026-11-29T21:21:57Z INFO  flowspecd::sample] sample fs_3dc1f2978d0fa3d1: 10.1.0.2:54446 > 10.2.0.2:53 udp len 58 dscp 0
+[2026-11-29T21:21:57Z INFO  flowspecd::sample] sample fs_e0e0f4b751657360: 10.1.0.2:55322 > 10.2.0.2:8080 tcp flags S len 60 dscp 0
+[2026-11-29T21:21:57Z INFO  flowspecd::sample] sample fs_e0e0fbb751657f45: 10.1.0.2 > 10.2.0.2 icmp type 8 code 0 len 84 dscp 0
+```
+
+This shows what a rule is hitting, for example whether a mitigation rule is dropping the attack or legitimate traffic. The line names the rule by its id, the same id as in the metrics and in the log line that reports the rule being installed.
+
+- The sample is of everything the rule matches, including what it then drops or rate-limits. The rule's other actions are unaffected.
+- Each rule is sampled at up to `--sample-rate` packets per second (default 10), counted per rule, so a rule matching an attack cannot flood the log. The cap is enforced in the data plane; packets beyond it cost nothing extra.
+- The lines are logged at `info` level under the target `flowspecd::sample`, so `RUST_LOG=warn,flowspecd::sample=info` keeps only them, and `RUST_LOG=info,flowspecd::sample=off` drops them.
+- `--sample-rate 0` turns sampling off: the S bit is then ignored.
+- Sampling needs the same privileges as enforcing. If the daemon cannot set it up (with nftables: another program is already listening on the NFLOG group), it says so at startup and runs without sampling.
+- With `continue`, a packet can go through several sampled rules. nftables logs it once for each; XDP logs it once, for the first of them.
+
 A rule is IPv6 if it has an IPv6 prefix or `flow-label`; otherwise it is IPv4:
 
 ```bash
@@ -181,6 +205,7 @@ Both backends enforce the same rules with the same first-match order. They diffe
 | Where packets are judged | `forward` hook: only traffic routed through the box | ingress of each `--xdp-interface`: forwarded traffic and traffic to the box itself |
 | Capacity | no fixed limit | 512 rules; per field at most 4 separate ranges, 4 flag alternatives |
 | TCP flags | the low 8 flag bits | all 12 header flag bits |
+| Sampled packets reach the daemon | through an NFLOG group (`--sample-nflog-group`) | through a BPF ring buffer |
 | Daemon killed (`kill -9`, crash) | rules stay until the next start | program detaches, filtering stops |
 | Needs | `nft`, root | Linux 5.17+, root or `CAP_BPF` + `CAP_NET_ADMIN` |
 
@@ -200,6 +225,7 @@ The daemon owns the table `inet flowspec` and recreates it on startup. Do not pu
 - Each FlowSpec rule has an id `fs_<16 hex>` derived from its NLRI. It appears as the rule comment and as the `rule` label in the metrics.
 - Named counters `<id>_m` (matched) and `<id>_d` (dropped) keep counting across ruleset changes for as long as the rule exists.
 - A rate-limited rule has its own chain named after its id, and a named limiter `<id>_l` whose state also carries over.
+- A sampled rule has a named limiter `<id>_s` and, ahead of the nft rule that acts on its packets, one that logs them to the NFLOG group, as far as the limiter allows. The daemon is the listener on that group; no other program can listen on it at the same time.
 
 ```bash
 nft list table inet flowspec
@@ -212,7 +238,7 @@ What is implemented follows the RFCs listed at the top; received UPDATEs are val
 **FlowSpec (RFC 8955, RFC 8956)**
 
 - **Validation procedure (Section 6).** Rules are not checked against unicast routing, because the daemon carries no unicast routes. The only origin check is that an eBGP peer's AS is the left-most in AS_PATH. Peer with a router or controller you trust.
-- **Sampling (Section 7.3).** The S bit of the traffic-action community is ignored. The T bit is implemented; see "Rules that do not stop evaluation".
+- **Sampling (Section 7.3).** The RFC says only that the S bit "enables traffic sampling and logging". Here that is a capped number of packets per second per rule, logged as header fields; see "Sampling". Packets are not kept in a capture format or exported to a collector (sFlow, IPFIX).
 - **Redirect actions** (rt-redirect, including the IPv6 form) cannot be enforced. A rule carrying one is not installed, even if it has other actions.
 - **Conflicting actions (Section 7.7).** A byte rate and a packet rate on the same rule are refused unless one of them is zero or infinite. If an action is given twice on one rule, the first one counts. If several rules apply to a packet (the T bit) and more than one sets the DSCP, the last one applied wins.
 - **FlowSpec VPN** (SAFI 134) is not supported.
@@ -240,6 +266,6 @@ make test-xdp   # XDP program tests, needs root
 make test-e2e   # against real BGP implementations, no privileges needed
 ```
 
-`make test-e2e` runs the daemon on loopback against [GoBGP](https://github.com/osrg/gobgp) and [ExaBGP](https://github.com/Exa-Networks/exabgp) and checks what each side ends up with: the rules the daemon would install for what the peer announces, and what the peer learns from the daemon. It covers IPv4 and IPv6 rules, withdrawals, ordering, iBGP and eBGP with 2- and 4-octet AS numbers, Route Refresh, and Graceful Restart across a killed and restarted peer. A third part uses a scripted peer for what real implementations do not produce: malformed messages and the corner cases of Graceful Restart. The tests need `gobgpd`, `gobgp` and `exabgp` (version 5) on `PATH`, or `GOBGP_DIR` and `EXABGP_BIN` pointing at them; tests for a missing one are skipped.
+`make test-e2e` runs the daemon on loopback against [GoBGP](https://github.com/osrg/gobgp) and [ExaBGP](https://github.com/Exa-Networks/exabgp) and checks what each side ends up with: the rules the daemon would install for what the peer announces, and what the peer learns from the daemon. It covers IPv4 and IPv6 rules, withdrawals, ordering, the sampling and non-terminal action bits, iBGP and eBGP with 2- and 4-octet AS numbers, Route Refresh, and Graceful Restart across a killed and restarted peer. A third part uses a scripted peer for what real implementations do not produce: malformed messages and the corner cases of Graceful Restart. The tests need `gobgpd`, `gobgp` and `exabgp` (version 5) on `PATH`, or `GOBGP_DIR` and `EXABGP_BIN` pointing at them; tests for a missing one are skipped.
 
-`make test-xdp` loads the XDP program and runs it in the kernel on crafted packets with `BPF_PROG_TEST_RUN`; no network interface is involved. It checks every match field, the actions and the counters, and compares the kernel's verdict with an independent reference matcher on 24,000 random rule and packet combinations. It also prints the per-packet cost of scanning 0 to 512 rules.
+`make test-xdp` loads the XDP program and runs it in the kernel on crafted packets with `BPF_PROG_TEST_RUN`; no network interface is involved. It checks every match field, the actions, the counters and sampling, and compares the kernel's verdict with an independent reference matcher on 24,000 random rule and packet combinations. It also prints the per-packet cost of scanning 0 to 512 rules.
