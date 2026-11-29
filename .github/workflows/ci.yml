@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  # The BGP implementations the end-to-end tests run against. The GoBGP
+  # archive is checked against its SHA-256 before anything in it is run.
+  GOBGP_VERSION: 3.37.0
+  GOBGP_SHA256: e20b2a155fe14450b9fe37e5c1a1d1bfe101eb479645f5bbea860a8fde30e522
+  EXABGP_VERSION: 5.0.15
+
+jobs:
+  # Unit tests, and the build the release workflow makes
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # build.rs compiles the XDP program with clang
+      - name: Install clang
+        run: clang --version || (sudo apt-get update && sudo apt-get install -y clang)
+
+      - name: Unit tests
+        run: cargo test
+
+      - name: Release build (musl)
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --target x86_64-unknown-linux-musl
+
+  # The XDP program, run in the runner's kernel on crafted packets
+  xdp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang
+        run: clang --version || (sudo apt-get update && sudo apt-get install -y clang)
+
+      - name: Kernel version
+        run: uname -r
+
+      - name: XDP program tests
+        run: make test-xdp
+
+  # The daemon against GoBGP, ExaBGP and a scripted peer, on loopback
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang
+        run: clang --version || (sudo apt-get update && sudo apt-get install -y clang)
+
+      - name: Install GoBGP
+        run: |
+          archive="gobgp_${GOBGP_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL -o "$archive" \
+            "https://github.com/osrg/gobgp/releases/download/v${GOBGP_VERSION}/${archive}"
+          echo "${GOBGP_SHA256}  ${archive}" | sha256sum --check
+          mkdir -p "$HOME/gobgp"
+          tar -xzf "$archive" -C "$HOME/gobgp" gobgp gobgpd
+          echo "GOBGP_DIR=$HOME/gobgp" >> "$GITHUB_ENV"
+          "$HOME/gobgp/gobgpd" --version
+
+      - name: Install ExaBGP
+        run: |
+          python3 -m venv "$HOME/exabgp"
+          "$HOME/exabgp/bin/pip" install "exabgp==${EXABGP_VERSION}"
+          echo "EXABGP_BIN=$HOME/exabgp/bin/exabgp" >> "$GITHUB_ENV"
+          "$HOME/exabgp/bin/exabgp" version
+
+      - name: End-to-end tests
+        env:
+          # A missing peer is an error here, not a reason to skip its tests
+          E2E_REQUIRE_PEERS: "1"
+        run: make test-e2e
