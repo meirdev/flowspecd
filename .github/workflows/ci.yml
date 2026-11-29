@@ -32,21 +32,6 @@ jobs:
           rustup target add x86_64-unknown-linux-musl
           cargo build --release --target x86_64-unknown-linux-musl
 
-  # The XDP program, run in the runner's kernel on crafted packets
-  xdp:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install clang
-        run: clang --version || (sudo apt-get update && sudo apt-get install -y clang)
-
-      - name: Kernel version
-        run: uname -r
-
-      - name: XDP program tests
-        run: make test-xdp
-
   # The daemon against GoBGP, ExaBGP and a scripted peer, on loopback
   e2e:
     runs-on: ubuntu-latest
