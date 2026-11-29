@@ -14,11 +14,16 @@ test:
 
 # Runs the XDP program in the kernel on crafted packets (BPF_PROG_TEST_RUN).
 # Needs root. The test binary is built as the current user and only run
-# with sudo, so nothing in target/ ends up owned by root.
+# with sudo, so nothing in target/ ends up owned by root. Its path is taken
+# from cargo's JSON output, which is the same whatever the terminal, the
+# colour setting or the cargo version.
 test-xdp:
 	cargo test --no-run
-	sudo $$(cargo test --no-run 2>&1 | grep -o 'target/debug/deps/flowspecd-[0-9a-f]*' | tail -1) \
-		kernel_tests --ignored --test-threads=1 --nocapture
+	@binary=$$(cargo test --no-run --message-format=json 2>/dev/null \
+		| grep -o '"executable":"[^"]*"' | tail -1 | cut -d'"' -f4); \
+	if [ -z "$$binary" ]; then echo "test-xdp: cannot find the test binary" >&2; exit 1; fi; \
+	echo "sudo $$binary kernel_tests"; \
+	sudo "$$binary" kernel_tests --ignored --test-threads=1 --nocapture
 
 # Runs flowspecd against real BGP implementations on loopback (no root).
 # Needs gobgpd/gobgp and exabgp on PATH, or GOBGP_DIR / EXABGP_BIN set;
