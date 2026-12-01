@@ -408,17 +408,30 @@ struct pkt {
 	__u8 icmp_code;
 };
 
-// What the rules applied to a packet decided, collected while they are
-// scanned and acted on afterwards.
+// One candidate list being read: the next slot it offers, and where the
+// following ones are
+struct cursor {
+	__u32 head; // FS_NO_SLOT when the list is exhausted
+	__u32 next; // what follows head: a slot (run) or a candidates index
+	__u32 end;
+	__u32 run; // the list is a consecutive run of slots
+};
+
+// Everything the scan changes as it goes: where it is in the two candidate
+// lists, and what the rules applied so far decided, to be acted on when it
+// is over.
 //
-// It lives in a map, not on the stack with the rest of the scan state, for
-// the verifier's sake. The verifier tracks the constants written to the
-// stack, and with the sampling fields there the kernel rejected the program
-// as too large to verify (over a million instructions checked). What is
-// read from a map is just a number to the verifier.
-struct fs_result {
-	__u64 sample_id;   // the rule to report the packet as a sample of...
-	__u32 sample_rate; // ...at up to this many per second; 0 for no sample
+// It lives in a map, not on the stack, for the verifier's sake. The
+// verifier follows the values written to the stack, and checks the scan
+// again for every combination of them that an iteration can leave behind
+// (a list exhausted or not, a packet dropped or not, ...). With this state
+// on the stack it had to check several times as many instructions, close
+// to the million at which the kernel refuses a program. What is read from
+// a map is just a number to the verifier. The verifier_headroom test
+// reports where the program stands.
+struct fs_work {
+	struct cursor indexed;
+	struct cursor wild;
 	__u8 drop;
 	__u8 set_dscp;
 	__u8 dscp;
@@ -430,26 +443,16 @@ struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
 	__uint(max_entries, 1);
 	__type(key, __u32);
-	__type(value, struct fs_result);
-} result SEC(".maps");
+	__type(value, struct fs_work);
+} work SEC(".maps");
 
-// One candidate list being read: the next slot it offers, and where the
-// following ones are
-struct cursor {
-	__u32 head; // FS_NO_SLOT when the list is exhausted
-	__u32 next; // what follows head: a slot (run) or a candidates index
-	__u32 end;
-	__u32 run; // the list is a consecutive run of slots
-};
-
+// What the scan only reads, and where its changing state is
 struct scan {
 	struct pkt p;
 	__u32 rule_base; // first index of the bank in rules
 	__u32 single_run; // the candidates are one run of slots...
 	__u32 run_first;  // ...starting at this one
-	struct cursor indexed;
-	struct cursor wild;
-	struct fs_result *res;
+	struct fs_work *w;
 };
 
 static __always_inline int in_ranges(const struct fs_range *r, __u8 n, __u32 v)
@@ -653,7 +656,8 @@ static __always_inline void sample_packet(__u64 id, __u64 rate,
 }
 
 // Test the rule in `slot` and, if it matches, apply it: count it, charge
-// its rate limiter, note its DSCP marking and whether to sample it. Returns what a bpf_loop callback
+// its rate limiter, note its DSCP marking, report a sample. Returns what a
+// bpf_loop callback
 // returns: 1 to stop scanning, 0 to go on.
 //
 // Scanning stops at a matching rule unless the rule has the T bit, in which
@@ -669,6 +673,11 @@ static __always_inline long try_slot(struct scan *s, __u32 slot)
 		return 1;
 	if (!rule_matches(r, &s->p))
 		return 0;
+
+	// Sampling is of what the rule matched, dropped or not, and every
+	// sampled rule a packet goes through reports it
+	if (r->sample_rate)
+		sample_packet(r->id, r->sample_rate, &s->p);
 
 	int drop = r->verdict == FS_DROP;
 	if (r->verdict == FS_LIMIT_BYTES)
@@ -687,16 +696,7 @@ static __always_inline long try_slot(struct scan *s, __u32 slot)
 		}
 	}
 
-	// Sampling is of what the rule matched, dropped or not. The sample is
-	// sent once the scan is over: doing it here would have the verifier
-	// walk that code for every way a rule can match. A packet that goes
-	// through several sampled rules is reported for the first.
-	struct fs_result *res = s->res;
-	if (r->sample_rate && !res->sample_rate) {
-		res->sample_rate = r->sample_rate;
-		res->sample_id = id;
-	}
-
+	struct fs_work *res = s->w;
 	if (drop) {
 		res->drop = 1;
 		return 1;
@@ -724,18 +724,23 @@ static long scan_rule(__u32 index, void *data)
 	struct scan *s = data;
 	__u32 slot;
 
-	if (s->single_run)
-		return try_slot(s, s->run_first + index);
-
-	if (s->indexed.head <= s->wild.head) {
-		slot = s->indexed.head;
-		cursor_advance(&s->indexed);
+	if (s->single_run) {
+		slot = s->run_first + index;
 	} else {
-		slot = s->wild.head;
-		cursor_advance(&s->wild);
+		struct fs_work *w = s->w;
+
+		if (w->indexed.head <= w->wild.head) {
+			slot = w->indexed.head;
+			cursor_advance(&w->indexed);
+		} else {
+			slot = w->wild.head;
+			cursor_advance(&w->wild);
+		}
+		if (slot == FS_NO_SLOT)
+			return 1;
 	}
-	if (slot == FS_NO_SLOT)
-		return 1;
+	// One call site: try_slot is inlined, and the verifier checks every
+	// copy of it separately
 	return try_slot(s, slot);
 }
 
@@ -956,6 +961,13 @@ int flowspec(struct xdp_md *ctx)
 	if (!indexed_count && !wild_count)
 		return XDP_PASS;
 
+	struct fs_work *res = bpf_map_lookup_elem(&work, &zero);
+	if (!res)
+		return XDP_PASS;
+	res->drop = 0;
+	res->set_dscp = 0;
+	s.w = res;
+
 	// With only one list in play, and that list a run, the loop counts
 	// through it; otherwise it merges the two lists
 	__u32 only_start = !indexed_count ? wild_start :
@@ -964,22 +976,13 @@ int flowspec(struct xdp_md *ctx)
 		s.single_run = 1;
 		s.run_first = only_start & ~FS_RUN;
 	} else {
-		cursor_open(&s.indexed, cand_base, indexed_start,
+		cursor_open(&res->indexed, cand_base, indexed_start,
 			    indexed_count);
-		cursor_open(&s.wild, cand_base, wild_start, wild_count);
+		cursor_open(&res->wild, cand_base, wild_start, wild_count);
 	}
-	struct fs_result *res = bpf_map_lookup_elem(&result, &zero);
-	if (!res)
-		return XDP_PASS;
-	res->sample_rate = 0;
-	res->drop = 0;
-	res->set_dscp = 0;
-	s.res = res;
 
 	// Each iteration consumes one candidate; a rule is in one list only
 	bpf_loop(indexed_count + wild_count, scan_rule, &s, 0);
-	if (res->sample_rate)
-		sample_packet(res->sample_id, res->sample_rate, p);
 	if (res->drop)
 		return XDP_DROP;
 

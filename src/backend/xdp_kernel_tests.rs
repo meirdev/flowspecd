@@ -1211,8 +1211,8 @@ fn samples_are_capped_per_rule() {
 #[test]
 #[ignore = "needs root: run with `make test-xdp`"]
 fn sampling_follows_the_t_bit_and_the_configuration() {
-    // A packet that goes through two sampled rules is reported once, for
-    // the first
+    // A packet that goes through two sampled rules is reported by both,
+    // in the order they were applied
     let mut h = Harness::sampling(100);
     let marked = rule("destination 10.2.0.0/24 then mark 10 sample continue");
     let dropped = rule("destination 10.2.0.2/32 destination-port =80 then discard sample");
@@ -1220,13 +1220,13 @@ fn sampling_follows_the_t_bit_and_the_configuration() {
     h.install(&[unsampled, marked.clone(), dropped.clone()]);
     assert_eq!(h.verdict(&tcp4()), XDP_DROP);
     let rules: Vec<RuleId> = h.samples().into_iter().map(|(id, _)| id).collect();
-    assert_eq!(rules, [marked.id]);
-    // Where only the second one matches, it is the one reported
-    assert_eq!(h.verdict(&v4("10.1.0.2", "10.3.0.2")), XDP_PASS);
-    h.install(&[dropped.clone()]);
-    assert_eq!(h.verdict(&tcp4()), XDP_DROP);
+    assert_eq!(rules, [marked.id, dropped.id]);
+    // One that only the first matches is reported by the first alone
+    assert_eq!(h.verdict(&tcp4().with(|k| k.dport = 443)), XDP_PASS);
     let rules: Vec<RuleId> = h.samples().into_iter().map(|(id, _)| id).collect();
-    assert_eq!(rules, [dropped.id]);
+    assert_eq!(rules, [marked.id]);
+    assert_eq!(h.verdict(&v4("10.1.0.2", "10.3.0.2")), XDP_PASS);
+    assert_eq!(h.samples(), []);
 
     // With sampling off, the S bit changes nothing
     let mut h = Harness::new();
@@ -1506,6 +1506,33 @@ fn index_by_source_and_both_families() {
     assert_eq!(h.verdict(&v6("fd00::1", "2001:db8:3::1")), XDP_DROP);
     assert_eq!(h.verdict(&v6("fd00::1", "fd00::1234:5678:0:1")), XDP_DROP);
     assert_eq!(h.verdict(&v6("fd00::1", "fd00::2")), XDP_PASS);
+}
+
+/// The kernel checks every path through the program before loading it and
+/// gives up after a million instructions (BPF_COMPLEXITY_LIMIT_INSNS). How
+/// many it needs depends on the kernel version, so the program has to stay
+/// well below the limit on the kernel the tests run on to load on others.
+#[test]
+#[ignore = "needs root: run with `make test-xdp`"]
+fn verifier_headroom() {
+    const LIMIT: u32 = 1_000_000;
+    let mut h = Harness::new();
+    let kernel_state = h.backend.kernel.as_mut().expect("program is loaded");
+    let info = kernel_state.program().unwrap().info().expect("program info");
+    let checked = info
+        .verified_instruction_count()
+        .expect("the kernel reports the count (Linux 5.16+)");
+    println!(
+        "verifier_headroom: {} instructions checked, {:.0}% of the limit",
+        checked,
+        f64::from(checked) * 100.0 / f64::from(LIMIT)
+    );
+    assert!(
+        checked < LIMIT / 4,
+        "the program takes {} of the verifier's {} instructions; keep it under a quarter",
+        checked,
+        LIMIT
+    );
 }
 
 /// Not a pass/fail test: prints what one packet costs against rulesets of
