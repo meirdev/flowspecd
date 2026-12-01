@@ -283,7 +283,11 @@ impl Plan {
         }
 
         // With nothing indexed there is no point in a lookup
-        let kind = if lists.is_empty() { IndexKind::None } else { kind };
+        let kind = if lists.is_empty() {
+            IndexKind::None
+        } else {
+            kind
+        };
         Self { kind, wild, lists }
     }
 
@@ -700,11 +704,13 @@ impl Kernel {
         let rules = Array::try_from(take("rules")?).map_err(|e| kernel("map rules", e))?;
         let candidates =
             Array::try_from(take("candidates")?).map_err(|e| kernel("map candidates", e))?;
-        let prefixes = LpmTrie::try_from(take("prefixes")?).map_err(|e| kernel("map prefixes", e))?;
+        let prefixes =
+            LpmTrie::try_from(take("prefixes")?).map_err(|e| kernel("map prefixes", e))?;
         let layout = Array::try_from(take("layout")?).map_err(|e| kernel("map layout", e))?;
         let active = Array::try_from(take("active")?).map_err(|e| kernel("map active", e))?;
         let stats = PerCpuHashMap::try_from(take("stats")?).map_err(|e| kernel("map stats", e))?;
-        let buckets = BpfHashMap::try_from(take("buckets")?).map_err(|e| kernel("map buckets", e))?;
+        let buckets =
+            BpfHashMap::try_from(take("buckets")?).map_err(|e| kernel("map buckets", e))?;
         let samples = RingBuf::try_from(take("samples")?).map_err(|e| kernel("map samples", e))?;
 
         let mut state = Self {
@@ -854,12 +860,20 @@ impl Kernel {
         for (id, limit) in &self.installed {
             if !next.contains_key(id) {
                 if let Err(e) = stats.remove(id) {
-                    warn!("XDP: could not remove counters of {}: {}", RuleId::from_u64(*id), e);
+                    warn!(
+                        "XDP: could not remove counters of {}: {}",
+                        RuleId::from_u64(*id),
+                        e
+                    );
                 }
             }
             if limit.is_some() && !matches!(next.get(id), Some(Some(_))) {
                 if let Err(e) = self.buckets.remove(id) {
-                    warn!("XDP: could not remove limiter of {}: {}", RuleId::from_u64(*id), e);
+                    warn!(
+                        "XDP: could not remove limiter of {}: {}",
+                        RuleId::from_u64(*id),
+                        e
+                    );
                 }
             }
         }
@@ -944,11 +958,17 @@ mod tests {
     #[test]
     fn test_ipv4_prefix_and_ports() {
         // dest 10.1.2.0/24, protocol =6, dport >=1024 AND <=2000
-        let r = compile(&rule(
-            Afi::Ipv4,
-            &[0x01, 0x18, 10, 1, 2, 0x03, 0x81, 0x06, 0x05, 0x13, 0x04, 0x00, 0xd5, 0x07, 0xd0],
-            &DISCARD,
-        ), 0)
+        let r = compile(
+            &rule(
+                Afi::Ipv4,
+                &[
+                    0x01, 0x18, 10, 1, 2, 0x03, 0x81, 0x06, 0x05, 0x13, 0x04, 0x00, 0xd5, 0x07,
+                    0xd0,
+                ],
+                &DISCARD,
+            ),
+            0,
+        )
         .unwrap();
 
         assert_eq!((r.family, r.verdict), (4, VERDICT_DROP));
@@ -967,11 +987,14 @@ mod tests {
     #[test]
     fn test_ipv6_offset_prefix() {
         // source bits 64..104
-        let r = compile(&rule(
-            Afi::Ipv6,
-            &[0x02, 0x68, 0x40, 0x12, 0x34, 0x56, 0x78, 0x9a],
-            &DISCARD,
-        ), 0)
+        let r = compile(
+            &rule(
+                Afi::Ipv6,
+                &[0x02, 0x68, 0x40, 0x12, 0x34, 0x56, 0x78, 0x9a],
+                &DISCARD,
+            ),
+            0,
+        )
         .unwrap();
         assert_eq!(r.family, 6);
         assert_eq!(r.has_src, 1);
@@ -984,21 +1007,42 @@ mod tests {
     #[test]
     fn test_bit_tests() {
         // tcp-flags: SYN set AND ACK clear; fragment: not last-fragment
-        let r = compile(&rule(
-            Afi::Ipv4,
-            &[0x09, 0x01, 0x02, 0xc2, 0x10, 0x0c, 0x82, 0x08],
-            &DISCARD,
-        ), 0)
+        let r = compile(
+            &rule(
+                Afi::Ipv4,
+                &[0x09, 0x01, 0x02, 0xc2, 0x10, 0x0c, 0x82, 0x08],
+                &DISCARD,
+            ),
+            0,
+        )
         .unwrap();
         assert_eq!(r.n_tcp, 1);
-        assert_eq!(r.tcp[0], FsBits { mask: 0x12, value: 0x02 });
+        assert_eq!(
+            r.tcp[0],
+            FsBits {
+                mask: 0x12,
+                value: 0x02
+            }
+        );
         // Every fragment test is expressible: the program compares the bits
         assert_eq!(r.n_frag, 1);
-        assert_eq!(r.frag[0], FsBits { mask: 0x08, value: 0 });
+        assert_eq!(
+            r.frag[0],
+            FsBits {
+                mask: 0x08,
+                value: 0
+            }
+        );
 
         // A flag bit above the low 8, which nftables cannot match
         let r = compile(&rule(Afi::Ipv4, &[0x09, 0x91, 0x01, 0x00], &DISCARD), 0).unwrap();
-        assert_eq!(r.tcp[0], FsBits { mask: 0x100, value: 0x100 });
+        assert_eq!(
+            r.tcp[0],
+            FsBits {
+                mask: 0x100,
+                value: 0x100
+            }
+        );
     }
 
     #[test]
@@ -1008,14 +1052,20 @@ mod tests {
         assert_eq!((r.verdict, r.set_dscp), (VERDICT_ACCEPT, 0));
 
         let r = compile(&rule(Afi::Ipv4, &port, &rate(0x06, 125000.0)), 0).unwrap();
-        assert_eq!((r.verdict, r.rate, r.burst), (VERDICT_LIMIT_BYTES, 125000, 125000));
+        assert_eq!(
+            (r.verdict, r.rate, r.burst),
+            (VERDICT_LIMIT_BYTES, 125000, 125000)
+        );
 
         // A slow byte limit still admits whole packets
         let r = compile(&rule(Afi::Ipv4, &port, &rate(0x06, 300.0)), 0).unwrap();
         assert_eq!((r.rate, r.burst), (300, MIN_BYTE_BURST));
 
         let r = compile(&rule(Afi::Ipv4, &port, &rate(0x0c, 50.0)), 0).unwrap();
-        assert_eq!((r.verdict, r.rate, r.burst), (VERDICT_LIMIT_PACKETS, 50, 50));
+        assert_eq!(
+            (r.verdict, r.rate, r.burst),
+            (VERDICT_LIMIT_PACKETS, 50, 50)
+        );
 
         // An absurd rate is clamped rather than overflowing the bucket maths
         let r = compile(&rule(Afi::Ipv4, &port, &rate(0x06, 1e30)), 0).unwrap();
@@ -1036,7 +1086,12 @@ mod tests {
         ));
         // Four are fine, and adjacent values merge into one range
         let four = [0x05, 0x01, 1, 0x01, 3, 0x01, 5, 0x81, 7];
-        assert_eq!(compile(&rule(Afi::Ipv4, &four, &DISCARD), 0).unwrap().n_dport, 4);
+        assert_eq!(
+            compile(&rule(Afi::Ipv4, &four, &DISCARD), 0)
+                .unwrap()
+                .n_dport,
+            4
+        );
         let adjacent = [0x05, 0x01, 1, 0x01, 2, 0x01, 3, 0x01, 4, 0x81, 5];
         let r = compile(&rule(Afi::Ipv4, &adjacent, &DISCARD), 0).unwrap();
         assert_eq!((r.n_dport, r.dport[0]), (1, FsRange { lo: 1, hi: 5 }));
@@ -1048,7 +1103,9 @@ mod tests {
         rules
             .iter()
             .map(|text| {
-                let nlri = parse_command(&format!("announce flowspec {}", text)).unwrap().flowspec;
+                let nlri = parse_command(&format!("announce flowspec {}", text))
+                    .unwrap()
+                    .flowspec;
                 compile(&Rule::compile(&nlri, &DISCARD).unwrap(), 0).unwrap()
             })
             .collect()
@@ -1069,7 +1126,11 @@ mod tests {
                 6
             }
         };
-        let wanted = IndexPrefix { family, addr: bytes, len };
+        let wanted = IndexPrefix {
+            family,
+            addr: bytes,
+            len,
+        };
         &plan
             .lists
             .iter()
@@ -1139,10 +1200,10 @@ mod tests {
     #[test]
     fn test_plan_families_and_offset_prefixes() {
         let rules = compiled(&[
-            "destination 2001:db8::/32",             // 0
-            "destination 2001:db8:1::/48",           // 1
-            "destination ::1234:5678:0:0/96/64",     // 2: offset, not indexable
-            "destination 32.1.13.184/32",            // 3: same leading bytes as 2001:db8::
+            "destination 2001:db8::/32",         // 0
+            "destination 2001:db8:1::/48",       // 1
+            "destination ::1234:5678:0:0/96/64", // 2: offset, not indexable
+            "destination 32.1.13.184/32",        // 3: same leading bytes as 2001:db8::
         ]);
         let plan = Plan::best(&rules);
         assert_eq!(plan.wild, [2]);
@@ -1160,7 +1221,11 @@ mod tests {
         assert!(!is_run(&[]));
 
         // An unindexed ruleset is one run: slots 0, 1, 2, ...
-        let plan = Plan::best(&compiled(&["destination-port =80", "protocol =udp", "dscp =46"]));
+        let plan = Plan::best(&compiled(&[
+            "destination-port =80",
+            "protocol =udp",
+            "dscp =46",
+        ]));
         assert_eq!(plan.kind, IndexKind::None);
         assert_eq!(plan.candidates(), 0);
 
