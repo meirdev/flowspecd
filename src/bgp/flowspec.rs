@@ -563,8 +563,7 @@ mod tests {
         );
 
         // source bits 64..104 (RFC 8956 Section 3.8.2 style): 5 pattern octets
-        let (nlri, _) =
-            parse6(&[0x08, 0x02, 0x68, 0x40, 0x12, 0x34, 0x56, 0x78, 0x9a]).unwrap();
+        let (nlri, _) = parse6(&[0x08, 0x02, 0x68, 0x40, 0x12, 0x34, 0x56, 0x78, 0x9a]).unwrap();
         assert!(matches!(
             &nlri.components[0],
             Component::SourcePrefixV6(p) if p.length == 104 && p.offset == 64 && p.pattern.len() == 5
@@ -656,7 +655,13 @@ mod tests {
         let data = [0x03, 0x05, 0x81, 0x50, 0x03, 0x06, 0x81, 0x35];
         let (_, used) = parse4(&data).unwrap();
         assert_eq!(used, 4);
-        assert_eq!(FlowSpecNlri::parse_list(&data, Afi::Ipv4).unwrap().nlris.len(), 2);
+        assert_eq!(
+            FlowSpecNlri::parse_list(&data, Afi::Ipv4)
+                .unwrap()
+                .nlris
+                .len(),
+            2
+        );
     }
 
     #[test]
@@ -688,10 +693,15 @@ mod tests {
         let list = FlowSpecNlri::parse_list(&data, Afi::Ipv4).unwrap();
         assert_eq!(list.nlris.len(), 2);
         assert_eq!(list.malformed.len(), 1);
-        assert!(matches!(list.nlris[1].components[0], Component::SourcePort(_)));
+        assert!(matches!(
+            list.nlris[1].components[0],
+            Component::SourcePort(_)
+        ));
 
         // A length prefix that overruns the data cannot be skipped
-        assert!(FlowSpecNlri::parse_list(&[0x03, 0x05, 0x81, 0x50, 0x09, 0x05], Afi::Ipv4).is_err());
+        assert!(
+            FlowSpecNlri::parse_list(&[0x03, 0x05, 0x81, 0x50, 0x09, 0x05], Afi::Ipv4).is_err()
+        );
     }
 
     #[test]
@@ -779,7 +789,9 @@ mod tests {
 
     #[test]
     fn test_precedence_ipv6() {
-        let p32 = parse6(&[0x07, 0x01, 0x20, 0x00, 0x20, 0x01, 0x0d, 0xb8]).unwrap().0;
+        let p32 = parse6(&[0x07, 0x01, 0x20, 0x00, 0x20, 0x01, 0x0d, 0xb8])
+            .unwrap()
+            .0;
         let p48 = parse6(&[0x09, 0x01, 0x30, 0x00, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01])
             .unwrap()
             .0;
@@ -789,7 +801,10 @@ mod tests {
         // Lower offset first
         assert_eq!(precedence(&p32, &offset), Ordering::Less);
         // Families do not interleave
-        assert_eq!(precedence(&nlri4(&[0x05, 0x81, 0x50]), &p48), Ordering::Less);
+        assert_eq!(
+            precedence(&nlri4(&[0x05, 0x81, 0x50]), &p48),
+            Ordering::Less
+        );
     }
 
     #[test]

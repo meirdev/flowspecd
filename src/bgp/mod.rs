@@ -31,6 +31,8 @@ pub const GR_MAX_RESTART_TIME: u16 = 0x0FFF;
 /// Per-family flag: forwarding state was preserved
 const GR_FAMILY_FORWARDING: u8 = 0x80;
 
+/// Cease subcode: the operator ended the session (RFC 4486 Section 4)
+pub const CEASE_ADMINISTRATIVE_SHUTDOWN: u8 = 2;
 /// Cease subcode: the session is to be fully terminated even where
 /// NOTIFICATIONs are otherwise graceful (RFC 8538 Section 3)
 pub const CEASE_HARD_RESET: u8 = 9;
@@ -121,6 +123,21 @@ pub enum ErrorCode {
     /// A peer's NOTIFICATION is still a NOTIFICATION whatever its code.
     #[deku(id_pat = "_")]
     Unknown(u8),
+}
+
+impl ErrorCode {
+    /// The code as it is on the wire
+    pub fn code(self) -> u8 {
+        match self {
+            Self::MessageHeader => 1,
+            Self::OpenMessage => 2,
+            Self::UpdateMessage => 3,
+            Self::HoldTimerExpired => 4,
+            Self::FiniteStateMachine => 5,
+            Self::Cease => 6,
+            Self::Unknown(code) => code,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, DekuRead, DekuWrite)]
@@ -251,7 +268,6 @@ pub struct Update {
 /// BGP Capability (RFC 5492)
 /// Format: code (1 byte) + length (1 byte) + value
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum Capability {
     MultiProtocol { afi: Afi, safi: Safi },
     RouteRefresh,
@@ -490,7 +506,9 @@ impl Open {
                             notification: head & GR_FLAG_NOTIFICATION != 0,
                             restart_time: head & GR_MAX_RESTART_TIME,
                             families: families
-                                .chunks_exact(4)
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
                                 .map(|f| {
                                     (
                                         u16::from_be_bytes([f[0], f[1]]),
@@ -526,11 +544,17 @@ impl Open {
                 return Err(error(0, "truncated optional parameter".to_string()));
             };
             let Some(value) = rest.get(..*param_len as usize) else {
-                return Err(error(0, "optional parameter runs past the OPEN".to_string()));
+                return Err(error(
+                    0,
+                    "optional parameter runs past the OPEN".to_string(),
+                ));
             };
             params = &rest[*param_len as usize..];
             if *param_type != OPT_PARAM_CAPABILITIES {
-                return Err(error(4, format!("unsupported optional parameter {}", param_type)));
+                return Err(error(
+                    4,
+                    format!("unsupported optional parameter {}", param_type),
+                ));
             }
 
             let mut list = value;
@@ -539,7 +563,10 @@ impl Open {
                     return Err(error(0, "truncated capability".to_string()));
                 };
                 let Some(capability) = rest.get(..*len as usize) else {
-                    return Err(error(0, format!("capability {} runs past its parameter", code)));
+                    return Err(error(
+                        0,
+                        format!("capability {} runs past its parameter", code),
+                    ));
                 };
                 list = &rest[*len as usize..];
 
@@ -683,8 +710,17 @@ mod tests {
     #[test]
     fn test_open_graceful_restart_capability() {
         // Not offered unless asked for
-        assert_eq!(Open::with_flowspec(65001, 180, 1).capabilities().graceful_restart, None);
-        assert!(Open::with_flowspec(65001, 180, 1).capabilities().route_refresh);
+        assert_eq!(
+            Open::with_flowspec(65001, 180, 1)
+                .capabilities()
+                .graceful_restart,
+            None
+        );
+        assert!(
+            Open::with_flowspec(65001, 180, 1)
+                .capabilities()
+                .route_refresh
+        );
 
         let offer = |restarted| {
             Open::build(
@@ -752,7 +788,15 @@ mod tests {
             open.validate(0x0A000001).map_err(|e| e.subcode)
         };
         // What we send ourselves is valid, in one Capabilities parameter
-        let ours = Open::build(65002, 90, 0x0A000002, &OpenOptions { graceful_restart_time: Some(120), restarted: true });
+        let ours = Open::build(
+            65002,
+            90,
+            0x0A000002,
+            &OpenOptions {
+                graceful_restart_time: Some(120),
+                restarted: true,
+            },
+        );
         assert!(ours.validate(0x0A000001).is_ok());
         assert_eq!(ours.opt_params[0], 2);
         assert_eq!(ours.opt_params[1] as usize, ours.opt_params.len() - 2);
@@ -870,5 +914,4 @@ mod tests {
         let err = open.validate(my_bgp_id).unwrap_err();
         assert_eq!(err.subcode, 3); // Bad BGP Identifier
     }
-
 }

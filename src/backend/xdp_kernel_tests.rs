@@ -19,7 +19,9 @@ use deku::DekuContainerWrite;
 
 use super::*;
 use crate::bgp::command::parse_command;
-use crate::rule::{FlowMatch, FRAG_DONT_FRAGMENT, FRAG_FIRST_FRAGMENT, FRAG_IS_FRAGMENT, FRAG_LAST_FRAGMENT};
+use crate::rule::{
+    FlowMatch, FRAG_DONT_FRAGMENT, FRAG_FIRST_FRAGMENT, FRAG_IS_FRAGMENT, FRAG_LAST_FRAGMENT,
+};
 
 const XDP_DROP: u32 = 1;
 const XDP_PASS: u32 = 2;
@@ -148,8 +150,10 @@ impl Pkt {
                     out.extend_from_slice(&self.sport.to_be_bytes());
                     out.extend_from_slice(&self.dport.to_be_bytes());
                     out.extend_from_slice(&[0; 8]); // seq, ack
-                    // data offset 5, then the 12 flag bits
-                    out.extend_from_slice(&((5u16 << 12) | (self.tcp_flags & 0x0fff)).to_be_bytes());
+                                                    // data offset 5, then the 12 flag bits
+                    out.extend_from_slice(
+                        &((5u16 << 12) | (self.tcp_flags & 0x0fff)).to_be_bytes(),
+                    );
                     out.extend_from_slice(&[0xff, 0xff, 0, 0, 0, 0]); // window, csum, urg
                 }
                 UDP => {
@@ -198,11 +202,19 @@ impl Pkt {
         let mut out = vec![0x02, 0, 0, 0, 0, 0x01, 0x02, 0, 0, 0, 0, 0x02];
         for i in 0..self.vlans {
             // An outer 802.1ad tag when stacked, then 802.1Q
-            let tpid: u16 = if self.vlans == 2 && i == 0 { 0x88A8 } else { 0x8100 };
+            let tpid: u16 = if self.vlans == 2 && i == 0 {
+                0x88A8
+            } else {
+                0x8100
+            };
             out.extend_from_slice(&tpid.to_be_bytes());
             out.extend_from_slice(&(100 + i as u16).to_be_bytes());
         }
-        out.extend_from_slice(if self.v6 { &[0x86, 0xDD] } else { &[0x08, 0x00] });
+        out.extend_from_slice(if self.v6 {
+            &[0x86, 0xDD]
+        } else {
+            &[0x08, 0x00]
+        });
 
         let l4 = self.l4_bytes();
         if self.v6 {
@@ -419,10 +431,15 @@ impl Harness {
     /// packet as it would be logged
     fn samples(&mut self) -> Vec<(RuleId, String)> {
         let kernel_state = self.backend.kernel.as_mut().expect("program is loaded");
-        let ring = kernel_state.samples.as_mut().expect("nothing else reads the samples");
+        let ring = kernel_state
+            .samples
+            .as_mut()
+            .expect("nothing else reads the samples");
         let mut out = Vec::new();
         while let Some(record) = ring.next() {
-            let (rule, sample) = FsSample::from_bytes(&record).expect("a whole record").decode();
+            let (rule, sample) = FsSample::from_bytes(&record)
+                .expect("a whole record")
+                .decode();
             out.push((rule, sample.to_string()));
         }
         out
@@ -460,7 +477,9 @@ impl Harness {
 
     fn stats(&self, rule: &Rule) -> Option<RuleStats> {
         let id = rule.id.to_string();
-        self.backend.stats_source()().into_iter().find(|s| s.rule == id)
+        self.backend.stats_source()()
+            .into_iter()
+            .find(|s| s.rule == id)
     }
 }
 
@@ -479,7 +498,10 @@ fn no_rules_passes_everything() {
 #[ignore = "needs root: run with `make test-xdp`"]
 fn non_ip_traffic_is_passed() {
     let mut h = Harness::new();
-    h.install_text(&["destination 0.0.0.0/0 then discard", "destination ::/0 then discard"]);
+    h.install_text(&[
+        "destination 0.0.0.0/0 then discard",
+        "destination ::/0 then discard",
+    ]);
     // ARP
     let mut arp = vec![0xff; 12];
     arp.extend_from_slice(&[0x08, 0x06]);
@@ -580,22 +602,37 @@ fn protocol() {
     let proto = |p: u8| tcp4().with(|k| k.proto = p);
     h.check(
         "protocol =udp then discard",
-        &[(proto(UDP), XDP_DROP), (proto(TCP), XDP_PASS), (proto(GRE), XDP_PASS)],
+        &[
+            (proto(UDP), XDP_DROP),
+            (proto(TCP), XDP_PASS),
+            (proto(GRE), XDP_PASS),
+        ],
     );
     h.check(
         "protocol !=tcp then discard",
-        &[(proto(UDP), XDP_DROP), (proto(GRE), XDP_DROP), (proto(TCP), XDP_PASS)],
+        &[
+            (proto(UDP), XDP_DROP),
+            (proto(GRE), XDP_DROP),
+            (proto(TCP), XDP_PASS),
+        ],
     );
     h.check(
         "protocol [ =tcp =udp ] then discard",
-        &[(proto(UDP), XDP_DROP), (proto(TCP), XDP_DROP), (proto(ICMP), XDP_PASS)],
+        &[
+            (proto(UDP), XDP_DROP),
+            (proto(TCP), XDP_DROP),
+            (proto(ICMP), XDP_PASS),
+        ],
     );
     // IPv6: the upper-layer protocol, found past extension headers
     h.check(
         "destination ::/0 next-header =udp then discard",
         &[
             (tcp6().with(|k| k.proto = UDP), XDP_DROP),
-            (tcp6().with(|k| (k.proto, k.ext_headers) = (UDP, 2)), XDP_DROP),
+            (
+                tcp6().with(|k| (k.proto, k.ext_headers) = (UDP, 2)),
+                XDP_DROP,
+            ),
             (tcp6().with(|k| k.ext_headers = 2), XDP_PASS),
         ],
     );
@@ -649,7 +686,11 @@ fn ports() {
     );
     h.check(
         "source-port >1023 destination-port <1024 then discard",
-        &[(ports(40000, 80), XDP_DROP), (ports(80, 80), XDP_PASS), (ports(40000, 8080), XDP_PASS)],
+        &[
+            (ports(40000, 80), XDP_DROP),
+            (ports(80, 80), XDP_PASS),
+            (ports(40000, 8080), XDP_PASS),
+        ],
     );
 }
 
@@ -663,7 +704,12 @@ fn ports_need_a_transport_header() {
         "port =20560 then discard",
         &[
             (tcp4().with(|k| (k.sport, k.dport) = (20560, 1)), XDP_DROP),
-            (tcp4().with(|k| k.frag = Frag::First).with(|k| k.sport = 20560), XDP_DROP),
+            (
+                tcp4()
+                    .with(|k| k.frag = Frag::First)
+                    .with(|k| k.sport = 20560),
+                XDP_DROP,
+            ),
             // Later fragments carry no ports
             (tcp4().with(|k| k.frag = Frag::Middle), XDP_PASS),
             (tcp4().with(|k| k.frag = Frag::Last), XDP_PASS),
@@ -680,7 +726,8 @@ fn ports_need_a_transport_header() {
 fn icmp() {
     let mut h = Harness::new();
     let icmp4 = |t: u8, c: u8| tcp4().with(|k| (k.proto, k.icmp_type, k.icmp_code) = (ICMP, t, c));
-    let icmp6 = |t: u8, c: u8| tcp6().with(|k| (k.proto, k.icmp_type, k.icmp_code) = (ICMPV6, t, c));
+    let icmp6 =
+        |t: u8, c: u8| tcp6().with(|k| (k.proto, k.icmp_type, k.icmp_code) = (ICMPV6, t, c));
 
     h.check(
         "icmp-type =8 then discard",
@@ -708,7 +755,10 @@ fn icmp() {
         &[
             (icmp6(128, 0), XDP_DROP),
             (icmp6(129, 0), XDP_PASS),
-            (tcp6().with(|k| (k.proto, k.icmp_type) = (ICMP, 128)), XDP_PASS),
+            (
+                tcp6().with(|k| (k.proto, k.icmp_type) = (ICMP, 128)),
+                XDP_PASS,
+            ),
         ],
     );
 }
@@ -721,23 +771,43 @@ fn tcp_flags() {
 
     h.check(
         "tcp-flags syn then discard",
-        &[(flags(SYN), XDP_DROP), (flags(SYN | ACK), XDP_DROP), (flags(ACK), XDP_PASS)],
+        &[
+            (flags(SYN), XDP_DROP),
+            (flags(SYN | ACK), XDP_DROP),
+            (flags(ACK), XDP_PASS),
+        ],
     );
     h.check(
         "tcp-flags =syn+ack then discard",
-        &[(flags(SYN | ACK), XDP_DROP), (flags(SYN), XDP_PASS), (flags(ACK), XDP_PASS)],
+        &[
+            (flags(SYN | ACK), XDP_DROP),
+            (flags(SYN), XDP_PASS),
+            (flags(ACK), XDP_PASS),
+        ],
     );
     h.check(
         "tcp-flags =syn&!ack then discard",
-        &[(flags(SYN), XDP_DROP), (flags(SYN | FIN), XDP_DROP), (flags(SYN | ACK), XDP_PASS)],
+        &[
+            (flags(SYN), XDP_DROP),
+            (flags(SYN | FIN), XDP_DROP),
+            (flags(SYN | ACK), XDP_PASS),
+        ],
     );
     h.check(
         "tcp-flags [ rst fin ] then discard",
-        &[(flags(RST), XDP_DROP), (flags(FIN | ACK), XDP_DROP), (flags(ACK), XDP_PASS)],
+        &[
+            (flags(RST), XDP_DROP),
+            (flags(FIN | ACK), XDP_DROP),
+            (flags(ACK), XDP_PASS),
+        ],
     );
     h.check(
         "tcp-flags !=syn+ack then discard",
-        &[(flags(SYN), XDP_DROP), (flags(0), XDP_DROP), (flags(SYN | ACK), XDP_PASS)],
+        &[
+            (flags(SYN), XDP_DROP),
+            (flags(0), XDP_DROP),
+            (flags(SYN | ACK), XDP_PASS),
+        ],
     );
     // A flag bit in the high octet, beyond what nftables can match
     h.check(
@@ -820,7 +890,11 @@ fn packet_length_dscp_and_flow_label() {
 fn fragments() {
     let mut h = Harness::new();
     for family in [tcp4 as fn() -> Pkt, tcp6] {
-        let prefix = if family().v6 { "destination ::/0" } else { "destination 0.0.0.0/0" };
+        let prefix = if family().v6 {
+            "destination ::/0"
+        } else {
+            "destination 0.0.0.0/0"
+        };
         let frag = |f: Frag| family().with(|k| k.frag = f);
         let cases = |expected: [u32; 4]| {
             vec![
@@ -833,17 +907,38 @@ fn fragments() {
         let (d, p) = (XDP_DROP, XDP_PASS);
 
         // is-fragment: any fragment but the first
-        h.check(&format!("{} fragment is-fragment then discard", prefix), &cases([p, p, d, d]));
-        h.check(&format!("{} fragment first-fragment then discard", prefix), &cases([p, d, p, p]));
-        h.check(&format!("{} fragment last-fragment then discard", prefix), &cases([p, p, p, d]));
-        h.check(&format!("{} fragment not-a-fragment then discard", prefix), &cases([d, p, p, p]));
         h.check(
-            &format!("{} fragment [ first-fragment is-fragment ] then discard", prefix),
+            &format!("{} fragment is-fragment then discard", prefix),
+            &cases([p, p, d, d]),
+        );
+        h.check(
+            &format!("{} fragment first-fragment then discard", prefix),
+            &cases([p, d, p, p]),
+        );
+        h.check(
+            &format!("{} fragment last-fragment then discard", prefix),
+            &cases([p, p, p, d]),
+        );
+        h.check(
+            &format!("{} fragment not-a-fragment then discard", prefix),
+            &cases([d, p, p, p]),
+        );
+        h.check(
+            &format!(
+                "{} fragment [ first-fragment is-fragment ] then discard",
+                prefix
+            ),
             &cases([p, d, d, d]),
         );
-        h.check(&format!("{} fragment !is-fragment then discard", prefix), &cases([d, d, p, p]));
         h.check(
-            &format!("{} fragment =is-fragment&!last-fragment then discard", prefix),
+            &format!("{} fragment !is-fragment then discard", prefix),
+            &cases([d, d, p, p]),
+        );
+        h.check(
+            &format!(
+                "{} fragment =is-fragment&!last-fragment then discard",
+                prefix
+            ),
             &cases([p, p, d, p]),
         );
     }
@@ -857,7 +952,10 @@ fn fragments() {
         "fragment =dont-fragment&!is-fragment then discard",
         &[
             (tcp4().with(|k| k.df = true), XDP_DROP),
-            (tcp4().with(|k| (k.df, k.frag) = (true, Frag::Last)), XDP_PASS),
+            (
+                tcp4().with(|k| (k.df, k.frag) = (true, Frag::Last)),
+                XDP_PASS,
+            ),
         ],
     );
 }
@@ -869,12 +967,18 @@ fn first_matching_rule_decides() {
     let target = v4("10.1.0.2", "10.2.0.2");
     let neighbour = v4("10.1.0.2", "10.2.0.3");
 
-    h.install_text(&["destination 10.2.0.2/32", "destination 10.2.0.0/24 then discard"]);
+    h.install_text(&[
+        "destination 10.2.0.2/32",
+        "destination 10.2.0.0/24 then discard",
+    ]);
     assert_eq!(h.verdict(&target), XDP_PASS);
     assert_eq!(h.verdict(&neighbour), XDP_DROP);
 
     // Same rules, other order: the broad drop now shadows the accept
-    h.install_text(&["destination 10.2.0.0/24 then discard", "destination 10.2.0.2/32"]);
+    h.install_text(&[
+        "destination 10.2.0.0/24 then discard",
+        "destination 10.2.0.2/32",
+    ]);
     assert_eq!(h.verdict(&target), XDP_DROP);
     assert_eq!(h.verdict(&neighbour), XDP_DROP);
 }
@@ -918,11 +1022,17 @@ fn unwalkable_ipv6_header_chain_is_still_filtered() {
     // Address, length, DSCP and flow label do not depend on the chain
     h.check(
         "destination 2001:db8:2::/48 then discard",
-        &[(long_chain(), XDP_DROP), (tcp6().with(|k| k.ext_headers = 6), XDP_DROP)],
+        &[
+            (long_chain(), XDP_DROP),
+            (tcp6().with(|k| k.ext_headers = 6), XDP_DROP),
+        ],
     );
     h.check(
         "destination ::/0 flow-label =7 then discard",
-        &[(long_chain().with(|k| k.flow = 7), XDP_DROP), (long_chain(), XDP_PASS)],
+        &[
+            (long_chain().with(|k| k.flow = 7), XDP_DROP),
+            (long_chain(), XDP_PASS),
+        ],
     );
     h.check(
         "destination ::/0 dscp =46 then discard",
@@ -933,7 +1043,10 @@ fn unwalkable_ipv6_header_chain_is_still_filtered() {
     // components on them do not match, whatever the bytes further in say
     h.check(
         "destination ::/0 next-header =tcp then discard",
-        &[(long_chain(), XDP_PASS), (tcp6().with(|k| k.ext_headers = 6), XDP_DROP)],
+        &[
+            (long_chain(), XDP_PASS),
+            (tcp6().with(|k| k.ext_headers = 6), XDP_DROP),
+        ],
     );
     // 60 is the number of the extension header the walk stopped at
     h.check(
@@ -942,7 +1055,10 @@ fn unwalkable_ipv6_header_chain_is_still_filtered() {
     );
     h.check(
         "destination ::/0 destination-port =80 then discard",
-        &[(long_chain(), XDP_PASS), (tcp6().with(|k| k.ext_headers = 6), XDP_DROP)],
+        &[
+            (long_chain(), XDP_PASS),
+            (tcp6().with(|k| k.ext_headers = 6), XDP_DROP),
+        ],
     );
     h.check(
         "destination ::/0 tcp-flags syn then discard",
@@ -1017,7 +1133,11 @@ fn dscp_marking_rewrites_the_header() {
         let out = h.run(&input);
         assert_eq!(out.verdict, XDP_PASS);
         assert_eq!(out.packet[ip + 1], (46 << 2) | 0x01);
-        assert_eq!(ipv4_checksum(&out.packet[ip..ip + header_len]), 0, "checksum");
+        assert_eq!(
+            ipv4_checksum(&out.packet[ip..ip + header_len]),
+            0,
+            "checksum"
+        );
         // Nothing else changed
         let mut expected = input.clone();
         expected[ip + 1] = out.packet[ip + 1];
@@ -1031,7 +1151,12 @@ fn dscp_marking_rewrites_the_header() {
     input[15] |= 0x10; // an ECN bit (traffic class bit 0)
     let out = h.run(&input);
     assert_eq!(out.verdict, XDP_PASS);
-    let word = u32::from_be_bytes([out.packet[14], out.packet[15], out.packet[16], out.packet[17]]);
+    let word = u32::from_be_bytes([
+        out.packet[14],
+        out.packet[15],
+        out.packet[16],
+        out.packet[17],
+    ]);
     assert_eq!(word >> 28, 6);
     assert_eq!((word >> 22) & 0x3f, 46);
     assert_eq!((word >> 20) & 0x3, 1);
@@ -1055,7 +1180,9 @@ fn packet_rate(rate: f32) -> Vec<u8> {
 #[ignore = "needs root: run with `make test-xdp`"]
 fn rate_limits() {
     let mut h = Harness::new();
-    let nlri = parse_command("announce flowspec destination 10.2.0.2/32").unwrap().flowspec;
+    let nlri = parse_command("announce flowspec destination 10.2.0.2/32")
+        .unwrap()
+        .flowspec;
     let limited = tcp4();
     let other = v4("10.1.0.2", "10.2.0.9");
 
@@ -1085,7 +1212,12 @@ fn rate_limits() {
     let big = tcp4().with(|k| k.payload = 460);
     assert_eq!(big.ip_len(), 500);
     assert_eq!(
-        [h.verdict(&big), h.verdict(&big), h.verdict(&big), h.verdict(&big)],
+        [
+            h.verdict(&big),
+            h.verdict(&big),
+            h.verdict(&big),
+            h.verdict(&big)
+        ],
         [XDP_PASS, XDP_PASS, XDP_PASS, XDP_DROP]
     );
     // Even a 20-byte packet does not fit in the 14 bytes that are left
@@ -1106,7 +1238,9 @@ fn rate_limits() {
 #[ignore = "needs root: run with `make test-xdp`"]
 fn rate_limiter_state_survives_unrelated_commits() {
     let mut h = Harness::new();
-    let nlri = parse_command("announce flowspec destination 10.2.0.2/32").unwrap().flowspec;
+    let nlri = parse_command("announce flowspec destination 10.2.0.2/32")
+        .unwrap()
+        .flowspec;
     let limited = Rule::compile(&nlri, &packet_rate(2.0)).unwrap();
     let unrelated = rule("destination 10.9.9.9/32 then discard");
 
@@ -1135,13 +1269,22 @@ fn sampled_rules_report_their_packets() {
     h.install(&[dropped.clone(), accepted.clone(), silent]);
 
     // The sample describes the packet, whatever the rule does with it
-    assert_eq!(h.verdict(&tcp4().with(|k| k.tcp_flags = SYN | ACK)), XDP_DROP);
+    assert_eq!(
+        h.verdict(&tcp4().with(|k| k.tcp_flags = SYN | ACK)),
+        XDP_DROP
+    );
     assert_eq!(
         h.samples(),
-        [(dropped.id, "10.1.0.2:40000 > 10.2.0.2:80 tcp flags SA len 72 dscp 0".to_string())]
+        [(
+            dropped.id,
+            "10.1.0.2:40000 > 10.2.0.2:80 tcp flags SA len 72 dscp 0".to_string()
+        )]
     );
 
-    assert_eq!(h.verdict(&tcp6().with(|k| (k.proto, k.dscp) = (UDP, 46))), XDP_PASS);
+    assert_eq!(
+        h.verdict(&tcp6().with(|k| (k.proto, k.dscp) = (UDP, 46))),
+        XDP_PASS
+    );
     assert_eq!(h.verdict(&tcp6().with(|k| k.proto = ICMPV6)), XDP_PASS);
     assert_eq!(
         h.samples(),
@@ -1230,7 +1373,7 @@ fn sampling_follows_the_t_bit_and_the_configuration() {
 
     // With sampling off, the S bit changes nothing
     let mut h = Harness::new();
-    h.install(&[dropped.clone()]);
+    h.install(std::slice::from_ref(&dropped));
     assert_eq!(h.verdict(&tcp4()), XDP_DROP);
     assert_eq!(h.samples(), []);
 }
@@ -1255,12 +1398,22 @@ fn counters() {
 
     let stats = h.stats(&drop).unwrap();
     assert_eq!(
-        (stats.matched_packets, stats.matched_bytes, stats.dropped_packets, stats.dropped_bytes),
+        (
+            stats.matched_packets,
+            stats.matched_bytes,
+            stats.dropped_packets,
+            stats.dropped_bytes
+        ),
         (3, 300, 3, 300)
     );
     let stats = h.stats(&accept).unwrap();
     assert_eq!(
-        (stats.matched_packets, stats.matched_bytes, stats.dropped_packets, stats.dropped_bytes),
+        (
+            stats.matched_packets,
+            stats.matched_bytes,
+            stats.dropped_packets,
+            stats.dropped_bytes
+        ),
         (5, 250, 0, 0)
     );
 
@@ -1274,7 +1427,7 @@ fn counters() {
     assert!(h.stats(&drop).is_none());
 
     // A rule that returns starts from zero
-    h.install(&[drop.clone()]);
+    h.install(std::slice::from_ref(&drop));
     assert_eq!(h.stats(&drop).unwrap().matched_packets, 0);
 }
 
@@ -1290,7 +1443,11 @@ fn commits_alternate_between_the_two_halves() {
     // Each commit writes the half the previous one did not use, so stale
     // rules from two commits ago are always still in the map
     for round in 0..6 {
-        let (rules, dropped, passed) = if round % 2 == 0 { (&a, &to_2, &to_3) } else { (&b, &to_3, &to_2) };
+        let (rules, dropped, passed) = if round % 2 == 0 {
+            (&a, &to_2, &to_3)
+        } else {
+            (&b, &to_3, &to_2)
+        };
         h.install(rules);
         assert_eq!(h.verdict(dropped), XDP_DROP, "round {}", round);
         assert_eq!(h.verdict(passed), XDP_PASS, "round {}", round);
@@ -1306,7 +1463,13 @@ fn full_ruleset() {
     let mut h = Harness::new();
     // MAX_RULES rules that do not match the probe, except the very last
     let mut rules: Vec<Rule> = (0..MAX_RULES - 1)
-        .map(|i| rule(&format!("destination 172.16.{}.{}/32 then discard", i / 256, i % 256)))
+        .map(|i| {
+            rule(&format!(
+                "destination 172.16.{}.{}/32 then discard",
+                i / 256,
+                i % 256
+            ))
+        })
         .collect();
     rules.push(rule("destination 10.2.0.2/32 then discard"));
     h.install(&rules);
@@ -1363,7 +1526,10 @@ fn non_terminal_rules_let_later_rules_apply() {
     let out = h.run(&target.build());
     assert_eq!((out.verdict, dscp_of(&out.packet)), (XDP_PASS, 20));
     // Every rule up to the one that stopped has counted the packet
-    let matched: Vec<u64> = chain.iter().map(|r| h.stats(r).unwrap().matched_packets).collect();
+    let matched: Vec<u64> = chain
+        .iter()
+        .map(|r| h.stats(r).unwrap().matched_packets)
+        .collect();
     assert_eq!(matched, [1, 1, 1, 0]);
     // A packet outside the /16 skips to the discard
     assert_eq!(h.verdict(&v4("10.1.0.2", "10.9.0.1")), XDP_DROP);
@@ -1377,7 +1543,9 @@ fn non_terminal_rules_let_later_rules_apply() {
 
     // A rate limit that continues: under the limit the next rule decides,
     // over it the packet is dropped there and then
-    let nlri = parse_command("announce flowspec destination 10.2.0.2/32").unwrap().flowspec;
+    let nlri = parse_command("announce flowspec destination 10.2.0.2/32")
+        .unwrap()
+        .flowspec;
     let mut limit_and_continue = packet_rate(2.0);
     limit_and_continue.extend_from_slice(&[0x80, 0x07, 0, 0, 0, 0, 0, 0x01]);
     let limited = Rule::compile(&nlri, &limit_and_continue).unwrap();
@@ -1412,7 +1580,10 @@ fn index_keeps_evaluation_order() {
     h.install_text(&["destination 10.2.0.2/32", "protocol =udp then discard"]);
     assert_eq!(h.verdict(&udp), XDP_PASS);
     // A packet outside the prefix only sees the rule without one
-    assert_eq!(h.verdict(&v4("10.1.0.2", "10.9.9.9").with(|k| k.proto = UDP)), XDP_DROP);
+    assert_eq!(
+        h.verdict(&v4("10.1.0.2", "10.9.9.9").with(|k| k.proto = UDP)),
+        XDP_DROP
+    );
 
     // Interleaved: prefix, no prefix, prefix, no prefix
     h.install_text(&[
@@ -1427,7 +1598,7 @@ fn index_keeps_evaluation_order() {
     assert_eq!(h.verdict(&port(2)), XDP_DROP); // rule 2 before rule 3
     assert_eq!(h.verdict(&port(3)), XDP_PASS); // rule 3 before rule 4
     assert_eq!(h.verdict(&port(4)), XDP_DROP); // rule 5
-    // Outside 10.0.0.0/8 only the two rules without a prefix apply
+                                               // Outside 10.0.0.0/8 only the two rules without a prefix apply
     let elsewhere = |d: u16| v4("10.1.0.2", "192.168.5.9").with(|k| k.dport = d);
     assert_eq!(h.verdict(&elsewhere(2)), XDP_DROP);
     assert_eq!(h.verdict(&elsewhere(3)), XDP_DROP);
@@ -1483,9 +1654,15 @@ fn index_by_source_and_both_families() {
         "source 2001:db8:1::2/128 destination-port =80",
     ]);
     assert_eq!(h.verdict(&v4("10.1.0.2", "10.2.0.2")), XDP_DROP);
-    assert_eq!(h.verdict(&v4("10.1.0.3", "10.2.0.2").with(|k| k.dport = 443)), XDP_PASS);
+    assert_eq!(
+        h.verdict(&v4("10.1.0.3", "10.2.0.2").with(|k| k.dport = 443)),
+        XDP_PASS
+    );
     assert_eq!(h.verdict(&v4("10.1.0.3", "10.2.0.2")), XDP_DROP);
-    assert_eq!(h.verdict(&v4("10.1.9.9", "10.2.0.2").with(|k| k.dport = 443)), XDP_DROP);
+    assert_eq!(
+        h.verdict(&v4("10.1.9.9", "10.2.0.2").with(|k| k.dport = 443)),
+        XDP_DROP
+    );
     assert_eq!(h.verdict(&v4("10.3.0.1", "10.2.0.2")), XDP_PASS);
     // The same address bytes in the other family are a different key:
     // 2001:db8:1::/48 starts 0x20 0x01, and so does 32.1.13.184
@@ -1501,7 +1678,10 @@ fn index_by_source_and_both_families() {
         "destination 2001:db8:2::/48",
         "destination 2001:db8::/32 then discard",
     ]);
-    assert_eq!(h.verdict(&v6("fd00::1", "2001:db8:2:0:1234:5678::1")), XDP_DROP);
+    assert_eq!(
+        h.verdict(&v6("fd00::1", "2001:db8:2:0:1234:5678::1")),
+        XDP_DROP
+    );
     assert_eq!(h.verdict(&v6("fd00::1", "2001:db8:2::1")), XDP_PASS);
     assert_eq!(h.verdict(&v6("fd00::1", "2001:db8:3::1")), XDP_DROP);
     assert_eq!(h.verdict(&v6("fd00::1", "fd00::1234:5678:0:1")), XDP_DROP);
@@ -1518,7 +1698,11 @@ fn verifier_headroom() {
     const LIMIT: u32 = 1_000_000;
     let mut h = Harness::new();
     let kernel_state = h.backend.kernel.as_mut().expect("program is loaded");
-    let info = kernel_state.program().unwrap().info().expect("program info");
+    let info = kernel_state
+        .program()
+        .unwrap()
+        .info()
+        .expect("program info");
     let checked = info
         .verified_instruction_count()
         .expect("the kernel reports the count (Linux 5.16+)");
@@ -1545,21 +1729,37 @@ fn scan_cost() {
     // TCP 10.1.0.2:40000 -> 10.2.0.2:80
     let probe = tcp4().build();
 
-    let shapes: [(&str, fn(usize) -> String); 5] = [
+    /// A name, and the text of rule `i` of a ruleset of that shape
+    type Shape = (&'static str, fn(usize) -> String);
+    let shapes: [Shape; 5] = [
         ("each rule a different destination /32", |i| {
-            format!("destination 172.16.{}.{}/32 destination-port =80 then discard", i / 256, i % 256)
+            format!(
+                "destination 172.16.{}.{}/32 destination-port =80 then discard",
+                i / 256,
+                i % 256
+            )
         }),
         ("each rule a different source /32", |i| {
-            format!("source 172.16.{}.{}/32 destination-port =80 then discard", i / 256, i % 256)
+            format!(
+                "source 172.16.{}.{}/32 destination-port =80 then discard",
+                i / 256,
+                i % 256
+            )
         }),
         ("all rules on the packet's destination /32", |i| {
-            format!("destination 10.2.0.2/32 destination-port ={} then discard", 1000 + i)
+            format!(
+                "destination 10.2.0.2/32 destination-port ={} then discard",
+                1000 + i
+            )
         }),
         ("all rules on the packet's /24, nested /32 last", |i| {
             if i == 0 {
                 "destination 10.2.0.2/32 destination-port =1 then discard".to_string()
             } else {
-                format!("destination 10.2.0.0/24 destination-port ={} then discard", 1000 + i)
+                format!(
+                    "destination 10.2.0.0/24 destination-port ={} then discard",
+                    1000 + i
+                )
             }
         }),
         ("no prefix at all (port rules)", |i| {
@@ -1618,7 +1818,14 @@ impl Rng {
 }
 
 // Small pools shared by rules and packets, so that matches are common
-const V4_ADDRS: &[&str] = &["10.1.0.1", "10.1.0.2", "10.1.200.7", "10.2.0.1", "192.168.5.9", "200.0.0.1"];
+const V4_ADDRS: &[&str] = &[
+    "10.1.0.1",
+    "10.1.0.2",
+    "10.1.200.7",
+    "10.2.0.1",
+    "192.168.5.9",
+    "200.0.0.1",
+];
 const V6_ADDRS: &[&str] = &[
     "2001:db8::1",
     "2001:db8:1::5",
@@ -1647,7 +1854,14 @@ fn random_packet(rng: &mut Rng, v6: bool) -> Pkt {
     p.dscp = rng.pick(&[0, 10, 46]);
     p.flow = rng.pick(FLOWS);
     p.payload = rng.pick(PAYLOADS);
-    p.frag = rng.pick(&[Frag::Whole, Frag::Whole, Frag::Whole, Frag::First, Frag::Middle, Frag::Last]);
+    p.frag = rng.pick(&[
+        Frag::Whole,
+        Frag::Whole,
+        Frag::Whole,
+        Frag::First,
+        Frag::Middle,
+        Frag::Last,
+    ]);
     p.df = rng.chance(30);
     p.vlans = rng.pick(&[0, 0, 0, 1, 2]);
     p.ip_options = rng.pick(&[0, 0, 0, 1, 4]);
@@ -1676,7 +1890,11 @@ fn random_rule_text(rng: &mut Rng, v6: bool) -> String {
                 0 => "::/0".to_string(),
                 // Bits 64..96 only
                 1 => "::1234:5678:0:0/96/64".to_string(),
-                _ => format!("{}/{}", rng.pick(V6_ADDRS), rng.pick(&[16, 32, 48, 64, 96, 128])),
+                _ => format!(
+                    "{}/{}",
+                    rng.pick(V6_ADDRS),
+                    rng.pick(&[16, 32, 48, 64, 96, 128])
+                ),
             };
             fields.push(format!("{} {}", direction, text));
         } else {
@@ -1735,7 +1953,10 @@ fn random_rule_text(rng: &mut Rng, v6: bool) -> String {
         fields.push(format!("tcp-flags {}", expr));
     }
     if rng.chance(25) {
-        fields.push(format!("packet-length {}", numeric(rng, &[40, 60, 100, 240, 600, 1140])));
+        fields.push(format!(
+            "packet-length {}",
+            numeric(rng, &[40, 60, 100, 240, 600, 1140])
+        ));
     }
     if rng.chance(15) {
         fields.push(format!("dscp {}", numeric(rng, &[0, 10, 46])));
@@ -1755,13 +1976,21 @@ fn random_rule_text(rng: &mut Rng, v6: bool) -> String {
             "!=first-fragment",
         ];
         if !v6 {
-            options.extend(["dont-fragment", "!dont-fragment", "=dont-fragment&!is-fragment"]);
+            options.extend([
+                "dont-fragment",
+                "!dont-fragment",
+                "=dont-fragment&!is-fragment",
+            ]);
         }
         fields.push(format!("fragment {}", rng.pick(&options)));
     }
 
     if fields.is_empty() {
-        fields.push(if v6 { "destination ::/0".to_string() } else { "destination 0.0.0.0/0".to_string() });
+        fields.push(if v6 {
+            "destination ::/0".to_string()
+        } else {
+            "destination 0.0.0.0/0".to_string()
+        });
     }
     // Mostly discard; some accept, some of those letting later rules run
     let action = match rng.below(10) {
@@ -1787,7 +2016,11 @@ fn random_rulesets_agree_with_the_reference() {
         let mut texts: Vec<String> = Vec::new();
         let mut rules: Vec<Rule> = Vec::new();
         // Mostly small rulesets, some large enough for long nested lists
-        let size = if rng.chance(15) { 10 + rng.below(40) } else { 1 + rng.below(8) };
+        let size = if rng.chance(15) {
+            10 + rng.below(40)
+        } else {
+            1 + rng.below(8)
+        };
         for _ in 0..size {
             let family = rng_family(&mut rng);
             let text = random_rule_text(&mut rng, family);
@@ -1812,7 +2045,8 @@ fn random_rulesets_agree_with_the_reference() {
             let expected = reference_verdict(&rules, &packet);
             let got = h.verdict(&packet);
             assert_eq!(
-                got, expected,
+                got,
+                expected,
                 "kernel verdict {} but reference says {}\nrules, in order:\n  {}\npacket: {:?}",
                 got,
                 expected,
@@ -1830,8 +2064,18 @@ fn random_rulesets_agree_with_the_reference() {
         packets, RULESETS, matched, drops, skipped
     );
     // The generator must actually exercise matching, not just the pass path
-    assert!(matched * 5 > packets, "too few matches: {} of {}", matched, packets);
-    assert!(drops * 10 > packets, "too few drops: {} of {}", drops, packets);
+    assert!(
+        matched * 5 > packets,
+        "too few matches: {} of {}",
+        matched,
+        packets
+    );
+    assert!(
+        drops * 10 > packets,
+        "too few drops: {} of {}",
+        drops,
+        packets
+    );
 }
 
 fn rng_family(rng: &mut Rng) -> bool {

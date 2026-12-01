@@ -145,17 +145,77 @@ const PROTOCOL_NAMES: &[(&str, u64)] = &[
 ];
 
 const NUMERIC_FIELDS: &[NumericField] = &[
-    NumericField { name: "protocol", max: 0xFF, width: None, names: PROTOCOL_NAMES, build: Component::IpProtocol },
-    NumericField { name: "next-header", max: 0xFF, width: None, names: PROTOCOL_NAMES, build: Component::IpProtocol },
-    NumericField { name: "port", max: 0xFFFF, width: None, names: &[], build: Component::Port },
-    NumericField { name: "destination-port", max: 0xFFFF, width: None, names: &[], build: Component::DestinationPort },
-    NumericField { name: "source-port", max: 0xFFFF, width: None, names: &[], build: Component::SourcePort },
-    NumericField { name: "icmp-type", max: 0xFF, width: None, names: &[], build: Component::IcmpType },
-    NumericField { name: "icmp-code", max: 0xFF, width: None, names: &[], build: Component::IcmpCode },
-    NumericField { name: "packet-length", max: 0xFFFF, width: None, names: &[], build: Component::PacketLength },
-    NumericField { name: "dscp", max: 0x3F, width: None, names: &[], build: Component::Dscp },
+    NumericField {
+        name: "protocol",
+        max: 0xFF,
+        width: None,
+        names: PROTOCOL_NAMES,
+        build: Component::IpProtocol,
+    },
+    NumericField {
+        name: "next-header",
+        max: 0xFF,
+        width: None,
+        names: PROTOCOL_NAMES,
+        build: Component::IpProtocol,
+    },
+    NumericField {
+        name: "port",
+        max: 0xFFFF,
+        width: None,
+        names: &[],
+        build: Component::Port,
+    },
+    NumericField {
+        name: "destination-port",
+        max: 0xFFFF,
+        width: None,
+        names: &[],
+        build: Component::DestinationPort,
+    },
+    NumericField {
+        name: "source-port",
+        max: 0xFFFF,
+        width: None,
+        names: &[],
+        build: Component::SourcePort,
+    },
+    NumericField {
+        name: "icmp-type",
+        max: 0xFF,
+        width: None,
+        names: &[],
+        build: Component::IcmpType,
+    },
+    NumericField {
+        name: "icmp-code",
+        max: 0xFF,
+        width: None,
+        names: &[],
+        build: Component::IcmpCode,
+    },
+    NumericField {
+        name: "packet-length",
+        max: 0xFFFF,
+        width: None,
+        names: &[],
+        build: Component::PacketLength,
+    },
+    NumericField {
+        name: "dscp",
+        max: 0x3F,
+        width: None,
+        names: &[],
+        build: Component::Dscp,
+    },
     // "SHOULD be encoded as 4-octet quantities" (RFC 8956 Section 3.7)
-    NumericField { name: "flow-label", max: 0xF_FFFF, width: Some(2), names: &[], build: Component::FlowLabel },
+    NumericField {
+        name: "flow-label",
+        max: 0xF_FFFF,
+        width: Some(2),
+        names: &[],
+        build: Component::FlowLabel,
+    },
 ];
 
 /// A bitmask match field: keyword, flag names, error constructor
@@ -214,7 +274,12 @@ pub fn parse_pipe_command(line: &str) -> Result<PipeCommand, ParseError> {
         return Err(ParseError::EmptyInput);
     }
 
-    match line.split_whitespace().next().map(str::to_lowercase).as_deref() {
+    match line
+        .split_whitespace()
+        .next()
+        .map(str::to_lowercase)
+        .as_deref()
+    {
         Some("shutdown") | Some("stop") => Ok(PipeCommand::Shutdown),
         Some("refresh") => Ok(PipeCommand::Refresh),
         _ => parse_command(line).map(PipeCommand::FlowSpec),
@@ -256,62 +321,44 @@ pub fn parse_command(line: &str) -> Result<Command, ParseError> {
     })
 }
 
-/// Parse match fields up to `then` or the end; returns what follows
-fn parse_match<'a, 'b>(
-    mut tokens: &'a [&'b str],
-) -> Result<(FlowSpecNlri, &'a [&'b str]), ParseError> {
-    let mut components: Vec<Component> = Vec::new();
-
-    while let Some((&field, rest)) = tokens.split_first() {
-        if field == "then" {
-            break;
-        }
-
-        let component = if field == "source" || field == "destination" {
-            let (&value, rest) = rest
-                .split_first()
-                .filter(|(value, _)| **value != "then")
-                .ok_or_else(|| ParseError::MissingValue(field.to_string()))?;
-            tokens = rest;
-            match (field, value.contains(':')) {
-                ("source", false) => Component::SourcePrefix(parse_prefix(value)?),
-                ("source", true) => Component::SourcePrefixV6(parse_prefix_v6(value)?),
-                (_, false) => Component::DestinationPrefix(parse_prefix(value)?),
-                (_, true) => Component::DestinationPrefixV6(parse_prefix_v6(value)?),
-            }
-        } else if let Some(spec) = NUMERIC_FIELDS.iter().find(|f| f.name == field) {
-            let (values, rest) = take_values(field, rest)?;
-            tokens = rest;
-            (spec.build)(parse_numeric_values(spec, values)?)
-        } else if let Some(spec) = BITMASK_FIELDS.iter().find(|f| f.name == field) {
-            let (values, rest) = take_values(field, rest)?;
-            tokens = rest;
-            (spec.build)(parse_bitmask_values(spec, values)?)
-        } else {
-            return Err(ParseError::UnknownField(field.to_string()));
+/// Parse one field and its value(s) from the tokens after the field name.
+/// Returns the component and the tokens that follow it.
+fn parse_component<'a, 'b>(
+    field: &str,
+    rest: &'a [&'b str],
+) -> Result<(Component, &'a [&'b str]), ParseError> {
+    if field == "source" || field == "destination" {
+        let (&value, rest) = rest
+            .split_first()
+            .filter(|(value, _)| **value != "then")
+            .ok_or_else(|| ParseError::MissingValue(field.to_string()))?;
+        let component = match (field, value.contains(':')) {
+            ("source", false) => Component::SourcePrefix(parse_prefix(value)?),
+            ("source", true) => Component::SourcePrefixV6(parse_prefix_v6(value)?),
+            (_, false) => Component::DestinationPrefix(parse_prefix(value)?),
+            (_, true) => Component::DestinationPrefixV6(parse_prefix_v6(value)?),
         };
-
-        // Repeating a numeric or bitmask field adds alternatives (OR)
-        match components
-            .iter_mut()
-            .find(|c| c.type_code() == component.type_code())
-        {
-            None => components.push(component),
-            Some(existing) => merge(existing, component)
-                .map_err(|_| ParseError::DuplicateField(field.to_string()))?,
-        }
+        Ok((component, rest))
+    } else if let Some(spec) = NUMERIC_FIELDS.iter().find(|f| f.name == field) {
+        let (values, rest) = take_values(field, rest)?;
+        Ok(((spec.build)(parse_numeric_values(spec, values)?), rest))
+    } else if let Some(spec) = BITMASK_FIELDS.iter().find(|f| f.name == field) {
+        let (values, rest) = take_values(field, rest)?;
+        Ok(((spec.build)(parse_bitmask_values(spec, values)?), rest))
+    } else {
+        Err(ParseError::UnknownField(field.to_string()))
     }
+}
 
-    if components.is_empty() {
-        // Would match every packet; ask for 0.0.0.0/0 explicitly instead
-        return Err(ParseError::NoComponents);
-    }
-
-    // The address family follows the prefixes; a rule without any is IPv4
+/// The address family of a rule: it follows the prefixes, and a rule
+/// without any is IPv4
+fn address_family(components: &[Component]) -> Result<Afi, ParseError> {
     let is_v6 = |c: &Component| {
         matches!(
             c,
-            Component::DestinationPrefixV6(_) | Component::SourcePrefixV6(_) | Component::FlowLabel(_)
+            Component::DestinationPrefixV6(_)
+                | Component::SourcePrefixV6(_)
+                | Component::FlowLabel(_)
         )
     };
     let is_v4 = |c: &Component| {
@@ -334,7 +381,7 @@ fn parse_match<'a, 'b>(
     // IPv6 has no Don't Fragment bit; its position must be sent as zero
     // (RFC 8956 Section 3.6)
     if afi == Afi::Ipv6 {
-        for component in &components {
+        for component in components {
             if let Component::Fragment(matches) = component {
                 if matches.iter().any(|m| m.value & 0x01 != 0) {
                     return Err(ParseError::InvalidFragment(
@@ -344,6 +391,41 @@ fn parse_match<'a, 'b>(
             }
         }
     }
+
+    Ok(afi)
+}
+
+/// Parse match fields up to `then` or the end; returns what follows
+fn parse_match<'a, 'b>(
+    mut tokens: &'a [&'b str],
+) -> Result<(FlowSpecNlri, &'a [&'b str]), ParseError> {
+    let mut components: Vec<Component> = Vec::new();
+
+    while let Some((&field, rest)) = tokens.split_first() {
+        if field == "then" {
+            break;
+        }
+
+        let (component, rest) = parse_component(field, rest)?;
+        tokens = rest;
+
+        // Repeating a numeric or bitmask field adds alternatives (OR)
+        match components
+            .iter_mut()
+            .find(|c| c.type_code() == component.type_code())
+        {
+            None => components.push(component),
+            Some(existing) => merge(existing, component)
+                .map_err(|_| ParseError::DuplicateField(field.to_string()))?,
+        }
+    }
+
+    if components.is_empty() {
+        // Would match every packet; ask for 0.0.0.0/0 explicitly instead
+        return Err(ParseError::NoComponents);
+    }
+
+    let afi = address_family(&components)?;
 
     // Wire order, so the text form and the encoding agree
     components.sort_by_key(Component::type_code);
@@ -390,8 +472,8 @@ fn fix_end_bits(components: &mut [Component]) {
                     entry.op.end = i == last;
                 }
             }
-            DestinationPrefix(_) | SourcePrefix(_) | DestinationPrefixV6(_)
-            | SourcePrefixV6(_) => {}
+            DestinationPrefix(_) | SourcePrefix(_) | DestinationPrefixV6(_) | SourcePrefixV6(_) => {
+            }
         }
     }
 }
@@ -504,26 +586,25 @@ fn parse_bitmask_values(
 
     for value in values {
         for (i, term) in value.split('&').enumerate() {
-            let (not, match_, bits) =
-                match field.aliases.iter().find(|(name, ..)| *name == term) {
-                    Some((_, not, match_, bits)) => (*not, *match_, *bits),
-                    None => {
-                        let (not, rest) = match term.strip_prefix('!') {
-                            Some(rest) => (true, rest),
-                            None => (false, term),
-                        };
-                        let (match_, rest) = match rest.strip_prefix('=') {
-                            Some(rest) => (true, rest),
-                            None => (false, rest),
-                        };
-                        let mut bits = 0;
-                        for name in rest.split('+') {
-                            bits |= parse_flag(field, name)
-                                .ok_or_else(|| (field.invalid)(term.to_string()))?;
-                        }
-                        (not, match_, bits)
+            let (not, match_, bits) = match field.aliases.iter().find(|(name, ..)| *name == term) {
+                Some((_, not, match_, bits)) => (*not, *match_, *bits),
+                None => {
+                    let (not, rest) = match term.strip_prefix('!') {
+                        Some(rest) => (true, rest),
+                        None => (false, term),
+                    };
+                    let (match_, rest) = match rest.strip_prefix('=') {
+                        Some(rest) => (true, rest),
+                        None => (false, rest),
+                    };
+                    let mut bits = 0;
+                    for name in rest.split('+') {
+                        bits |= parse_flag(field, name)
+                            .ok_or_else(|| (field.invalid)(term.to_string()))?;
                     }
-                };
+                    (not, match_, bits)
+                }
+            };
 
             matches.push(BitmaskMatch {
                 op: BitmaskOp {
@@ -559,17 +640,22 @@ fn parse_prefix_v6(s: &str) -> Result<PrefixV6, ParseError> {
     let invalid = || ParseError::InvalidPrefix(s.to_string());
 
     let mut parts = s.split('/');
-    let addr: Ipv6Addr = parts.next().ok_or_else(invalid)?.parse().map_err(|_| invalid())?;
-    let length: u8 = parts.next().ok_or_else(invalid)?.parse().map_err(|_| invalid())?;
+    let addr: Ipv6Addr = parts
+        .next()
+        .ok_or_else(invalid)?
+        .parse()
+        .map_err(|_| invalid())?;
+    let length: u8 = parts
+        .next()
+        .ok_or_else(invalid)?
+        .parse()
+        .map_err(|_| invalid())?;
     let offset: u8 = match parts.next() {
         Some(o) => o.parse().map_err(|_| invalid())?,
         None => 0,
     };
     let match_all = length == 0 && offset == 0;
-    if parts.next().is_some()
-        || length > IPV6_MAX_PREFIX_LEN
-        || (offset >= length && !match_all)
-    {
+    if parts.next().is_some() || length > IPV6_MAX_PREFIX_LEN || (offset >= length && !match_all) {
         return Err(invalid());
     }
 
@@ -691,47 +777,15 @@ fn parse_actions(mut tokens: &[&str]) -> Result<Vec<TrafficAction>, ParseError> 
                 }
             }
             "rate-limit" => {
-                let text = value()?;
-                let rate: f32 = text
-                    .parse()
-                    .map_err(|_| ParseError::InvalidNumber(text.to_string()))?;
-                // "On encoding, the traffic-rate MUST NOT be negative"
-                // (RFC 8955 Section 7.1); NaN and infinity are not rates
-                if !rate.is_finite() || rate < 0.0 {
-                    return Err(ParseError::OutOfRange(format!("rate-limit {}", text)));
-                }
-                actions.push(TrafficAction::RateBytes { as_number: 0, rate });
+                actions.push(parse_rate_limit(value()?)?);
                 used = 2;
             }
             "mark" => {
-                let text = value()?;
-                let dscp: u8 = text
-                    .parse()
-                    .map_err(|_| ParseError::InvalidNumber(text.to_string()))?;
-                if dscp > 63 {
-                    return Err(ParseError::InvalidAction(format!(
-                        "DSCP must be 0-63, got {}",
-                        dscp
-                    )));
-                }
-                actions.push(TrafficAction::TrafficMarking { _reserved: 0, dscp });
+                actions.push(parse_mark(value()?)?);
                 used = 2;
             }
             "redirect" => {
-                let text = value()?;
-                let (asn, number) = text.split_once(':').ok_or_else(|| {
-                    ParseError::InvalidAction(format!(
-                        "redirect format should be 'asn:value', got {}",
-                        text
-                    ))
-                })?;
-                let as_number: u16 = asn
-                    .parse()
-                    .map_err(|_| ParseError::InvalidNumber(asn.to_string()))?;
-                let value: u32 = number
-                    .parse()
-                    .map_err(|_| ParseError::InvalidNumber(number.to_string()))?;
-                actions.push(TrafficAction::RedirectAs2 { as_number, value });
+                actions.push(parse_redirect(value()?)?);
                 used = 2;
             }
             other => return Err(ParseError::InvalidAction(other.to_string())),
@@ -740,6 +794,50 @@ fn parse_actions(mut tokens: &[&str]) -> Result<Vec<TrafficAction>, ParseError> 
     }
 
     Ok(actions)
+}
+
+/// `rate-limit <bytes/s>`
+fn parse_rate_limit(text: &str) -> Result<TrafficAction, ParseError> {
+    let rate: f32 = text
+        .parse()
+        .map_err(|_| ParseError::InvalidNumber(text.to_string()))?;
+    // "On encoding, the traffic-rate MUST NOT be negative" (RFC 8955
+    // Section 7.1); NaN and infinity are not rates
+    if !rate.is_finite() || rate < 0.0 {
+        return Err(ParseError::OutOfRange(format!("rate-limit {}", text)));
+    }
+    Ok(TrafficAction::RateBytes { as_number: 0, rate })
+}
+
+/// `mark <dscp>`
+fn parse_mark(text: &str) -> Result<TrafficAction, ParseError> {
+    let dscp: u8 = text
+        .parse()
+        .map_err(|_| ParseError::InvalidNumber(text.to_string()))?;
+    if dscp > 63 {
+        return Err(ParseError::InvalidAction(format!(
+            "DSCP must be 0-63, got {}",
+            dscp
+        )));
+    }
+    Ok(TrafficAction::TrafficMarking { _reserved: 0, dscp })
+}
+
+/// `redirect <asn>:<value>`
+fn parse_redirect(text: &str) -> Result<TrafficAction, ParseError> {
+    let (asn, number) = text.split_once(':').ok_or_else(|| {
+        ParseError::InvalidAction(format!(
+            "redirect format should be 'asn:value', got {}",
+            text
+        ))
+    })?;
+    let as_number: u16 = asn
+        .parse()
+        .map_err(|_| ParseError::InvalidNumber(asn.to_string()))?;
+    let value: u32 = number
+        .parse()
+        .map_err(|_| ParseError::InvalidNumber(number.to_string()))?;
+    Ok(TrafficAction::RedirectAs2 { as_number, value })
 }
 
 /// Join alternatives the way the parser reads them: bare if there is
@@ -862,9 +960,7 @@ impl fmt::Display for FlowSpecNlri {
                 Component::SourcePrefixV6(p) => write!(f, "source {}", v6_prefix_text(p))?,
                 Component::IpProtocol(m) => write_values(f, protocol, &numeric(m))?,
                 Component::Port(m) => write_values(f, "port", &numeric(m))?,
-                Component::DestinationPort(m) => {
-                    write_values(f, "destination-port", &numeric(m))?
-                }
+                Component::DestinationPort(m) => write_values(f, "destination-port", &numeric(m))?,
                 Component::SourcePort(m) => write_values(f, "source-port", &numeric(m))?,
                 Component::IcmpType(m) => write_values(f, "icmp-type", &numeric(m))?,
                 Component::IcmpCode(m) => write_values(f, "icmp-code", &numeric(m))?,
@@ -959,8 +1055,14 @@ mod tests {
     #[test]
     fn test_numeric_operators() {
         let ops = |text: &str| numeric(&nlri(text).components[0]);
-        assert_eq!(ops("packet-length >1500"), [(false, true, false, false, 1500)]);
-        assert_eq!(ops("packet-length >=1500"), [(false, true, true, false, 1500)]);
+        assert_eq!(
+            ops("packet-length >1500"),
+            [(false, true, false, false, 1500)]
+        );
+        assert_eq!(
+            ops("packet-length >=1500"),
+            [(false, true, true, false, 1500)]
+        );
         assert_eq!(ops("packet-length <64"), [(true, false, false, false, 64)]);
         assert_eq!(ops("packet-length <=64"), [(true, false, true, false, 64)]);
         assert_eq!(ops("protocol !=tcp"), [(true, true, false, false, 6)]);
@@ -973,7 +1075,10 @@ mod tests {
         // AND makes a range
         assert_eq!(
             numeric(&nlri("destination-port >=1024&<=2000").components[0]),
-            [(false, true, true, false, 1024), (true, false, true, true, 2000)]
+            [
+                (false, true, true, false, 1024),
+                (true, false, true, true, 2000)
+            ]
         );
         // A list is OR; a range inside it keeps its AND
         assert_eq!(
@@ -1015,12 +1120,24 @@ mod tests {
 
     #[test]
     fn test_numeric_range_checks() {
-        assert!(matches!(error("destination-port =70000"), ParseError::OutOfRange(_)));
+        assert!(matches!(
+            error("destination-port =70000"),
+            ParseError::OutOfRange(_)
+        ));
         assert!(matches!(error("protocol =256"), ParseError::OutOfRange(_)));
         assert!(matches!(error("dscp =64"), ParseError::OutOfRange(_)));
-        assert!(matches!(error("flow-label =1048576"), ParseError::OutOfRange(_)));
-        assert!(matches!(error("destination-port =http"), ParseError::InvalidNumber(_)));
-        assert!(matches!(error("protocol =nosuch"), ParseError::InvalidProtocol(_)));
+        assert!(matches!(
+            error("flow-label =1048576"),
+            ParseError::OutOfRange(_)
+        ));
+        assert!(matches!(
+            error("destination-port =http"),
+            ParseError::InvalidNumber(_)
+        ));
+        assert!(matches!(
+            error("protocol =nosuch"),
+            ParseError::InvalidProtocol(_)
+        ));
     }
 
     #[test]
@@ -1040,14 +1157,20 @@ mod tests {
             flags("tcp-flags [ syn rst ]"),
             [(false, false, false, 0x02), (false, false, false, 0x04)]
         );
-        assert!(matches!(error("tcp-flags bogus"), ParseError::InvalidTcpFlags(_)));
+        assert!(matches!(
+            error("tcp-flags bogus"),
+            ParseError::InvalidTcpFlags(_)
+        ));
     }
 
     #[test]
     fn test_unbracketed_value_does_not_swallow_the_rest() {
         // Used to fail with "invalid tcp flags: then"
         let cmd = parse_command("announce flowspec tcp-flags syn then discard").unwrap();
-        assert_eq!(bitmask(&cmd.flowspec.components[0]), [(false, false, false, 0x02)]);
+        assert_eq!(
+            bitmask(&cmd.flowspec.components[0]),
+            [(false, false, false, 0x02)]
+        );
         assert_eq!(cmd.actions.len(), 1);
 
         let n = nlri("tcp-flags syn destination-port =80");
@@ -1058,24 +1181,42 @@ mod tests {
     fn test_fragment() {
         let frag = |text: &str| bitmask(&nlri(text).components[0]);
         assert_eq!(frag("fragment is-fragment"), [(false, false, false, 0x02)]);
-        assert_eq!(frag("fragment dont-fragment"), [(false, false, false, 0x01)]);
+        assert_eq!(
+            frag("fragment dont-fragment"),
+            [(false, false, false, 0x01)]
+        );
         assert_eq!(
             frag("fragment [ first-fragment last-fragment ]"),
             [(false, false, false, 0x04), (false, false, false, 0x08)]
         );
         // Unfragmented: none of is-fragment, first-fragment, last-fragment
-        assert_eq!(frag("fragment not-a-fragment"), [(true, false, false, 0x0E)]);
-        assert!(matches!(error("fragment bogus"), ParseError::InvalidFragment(_)));
+        assert_eq!(
+            frag("fragment not-a-fragment"),
+            [(true, false, false, 0x0E)]
+        );
+        assert!(matches!(
+            error("fragment bogus"),
+            ParseError::InvalidFragment(_)
+        ));
     }
 
     #[test]
     fn test_bits_a_field_does_not_have_are_refused() {
         // Fragment is one octet with four defined bits
-        assert!(matches!(error("fragment 0x10"), ParseError::InvalidFragment(_)));
-        assert!(matches!(error("fragment 0x100"), ParseError::InvalidFragment(_)));
+        assert!(matches!(
+            error("fragment 0x10"),
+            ParseError::InvalidFragment(_)
+        ));
+        assert!(matches!(
+            error("fragment 0x100"),
+            ParseError::InvalidFragment(_)
+        ));
         assert!(parse_command("announce flowspec fragment 0x0f then discard").is_ok());
         // TCP flags are twelve bits
-        assert!(matches!(error("tcp-flags 0x1000"), ParseError::InvalidTcpFlags(_)));
+        assert!(matches!(
+            error("tcp-flags 0x1000"),
+            ParseError::InvalidTcpFlags(_)
+        ));
         assert!(parse_command("announce flowspec tcp-flags 0x800 then discard").is_ok());
         // No Don't Fragment in IPv6
         assert!(matches!(
@@ -1086,14 +1227,26 @@ mod tests {
             error("destination 2001:db8::/32 fragment 0x03"),
             ParseError::InvalidFragment(_)
         ));
-        assert!(parse_command("announce flowspec destination 2001:db8::/32 fragment is-fragment").is_ok());
+        assert!(
+            parse_command("announce flowspec destination 2001:db8::/32 fragment is-fragment")
+                .is_ok()
+        );
     }
 
     #[test]
     fn test_missing_values() {
-        assert_eq!(error("destination-port"), ParseError::MissingValue("destination-port".into()));
-        assert_eq!(error("destination-port [ ]"), ParseError::MissingValue("destination-port".into()));
-        assert!(matches!(error("destination-port [ =80"), ParseError::MissingValue(_)));
+        assert_eq!(
+            error("destination-port"),
+            ParseError::MissingValue("destination-port".into())
+        );
+        assert_eq!(
+            error("destination-port [ ]"),
+            ParseError::MissingValue("destination-port".into())
+        );
+        assert!(matches!(
+            error("destination-port [ =80"),
+            ParseError::MissingValue(_)
+        ));
         assert!(matches!(error("source"), ParseError::MissingValue(_)));
         assert!(matches!(
             parse_command("announce flowspec destination-port =80 then"),
@@ -1127,29 +1280,56 @@ mod tests {
                 .actions
                 .remove(0)
         };
-        assert!(matches!(action("rate-limit 1000000"), TrafficAction::RateBytes { rate, .. } if rate == 1000000.0));
-        assert!(matches!(action("mark 46"), TrafficAction::TrafficMarking { dscp: 46, .. }));
-        assert!(matches!(action("accept"), TrafficAction::Action { non_terminal: false, .. }));
+        assert!(
+            matches!(action("rate-limit 1000000"), TrafficAction::RateBytes { rate, .. } if rate == 1000000.0)
+        );
+        assert!(matches!(
+            action("mark 46"),
+            TrafficAction::TrafficMarking { dscp: 46, .. }
+        ));
+        assert!(matches!(
+            action("accept"),
+            TrafficAction::Action {
+                non_terminal: false,
+                ..
+            }
+        ));
         assert!(matches!(
             action("redirect 65001:100"),
-            TrafficAction::RedirectAs2 { as_number: 65001, value: 100 }
+            TrafficAction::RedirectAs2 {
+                as_number: 65001,
+                value: 100
+            }
         ));
     }
 
     #[test]
     fn test_several_actions() {
         let actions = |text: &str| {
-            parse_command(&format!("announce flowspec protocol =tcp then {}", text)).map(|c| c.actions)
+            parse_command(&format!("announce flowspec protocol =tcp then {}", text))
+                .map(|c| c.actions)
         };
 
         // The T bit: set by `continue`, clear for `accept`
         let marked = actions("mark 46 continue").unwrap();
         assert_eq!(marked.len(), 2);
-        assert!(matches!(marked[0], TrafficAction::TrafficMarking { dscp: 46, .. }));
-        assert!(matches!(marked[1], TrafficAction::Action { non_terminal: true, .. }));
+        assert!(matches!(
+            marked[0],
+            TrafficAction::TrafficMarking { dscp: 46, .. }
+        ));
+        assert!(matches!(
+            marked[1],
+            TrafficAction::Action {
+                non_terminal: true,
+                ..
+            }
+        ));
         assert!(matches!(
             actions("continue").unwrap()[..],
-            [TrafficAction::Action { non_terminal: true, .. }]
+            [TrafficAction::Action {
+                non_terminal: true,
+                ..
+            }]
         ));
 
         // The S bit shares that community with the T bit
@@ -1157,29 +1337,50 @@ mod tests {
             actions("discard sample").unwrap()[..],
             [
                 TrafficAction::RateBytes { .. },
-                TrafficAction::Action { sample: true, non_terminal: false, .. }
+                TrafficAction::Action {
+                    sample: true,
+                    non_terminal: false,
+                    ..
+                }
             ]
         ));
         for text in ["sample continue", "continue sample"] {
             assert!(matches!(
                 actions(text).unwrap()[..],
-                [TrafficAction::Action { sample: true, non_terminal: true, .. }]
+                [TrafficAction::Action {
+                    sample: true,
+                    non_terminal: true,
+                    ..
+                }]
             ));
         }
         assert!(matches!(
             actions("accept").unwrap()[..],
-            [TrafficAction::Action { sample: false, non_terminal: false, .. }]
+            [TrafficAction::Action {
+                sample: false,
+                non_terminal: false,
+                ..
+            }]
         ));
         assert!(actions("sample sample").is_err());
 
         let limited = actions("rate-limit 8000 mark 10").unwrap();
         assert!(matches!(limited[0], TrafficAction::RateBytes { rate, .. } if rate == 8000.0));
-        assert!(matches!(limited[1], TrafficAction::TrafficMarking { dscp: 10, .. }));
+        assert!(matches!(
+            limited[1],
+            TrafficAction::TrafficMarking { dscp: 10, .. }
+        ));
 
         // Stopping and continuing contradict each other
-        assert!(matches!(actions("accept continue"), Err(ParseError::InvalidAction(_))));
+        assert!(matches!(
+            actions("accept continue"),
+            Err(ParseError::InvalidAction(_))
+        ));
         assert!(matches!(actions("mark"), Err(ParseError::MissingValue(_))));
-        assert!(matches!(actions("mark 46 sideways"), Err(ParseError::InvalidAction(_))));
+        assert!(matches!(
+            actions("mark 46 sideways"),
+            Err(ParseError::InvalidAction(_))
+        ));
     }
 
     #[test]
@@ -1242,9 +1443,15 @@ mod tests {
     #[test]
     fn test_parse_shutdown() {
         for line in ["shutdown", "stop", "SHUTDOWN"] {
-            assert!(matches!(parse_pipe_command(line).unwrap(), PipeCommand::Shutdown));
+            assert!(matches!(
+                parse_pipe_command(line).unwrap(),
+                PipeCommand::Shutdown
+            ));
         }
-        assert!(matches!(parse_pipe_command("refresh").unwrap(), PipeCommand::Refresh));
+        assert!(matches!(
+            parse_pipe_command("refresh").unwrap(),
+            PipeCommand::Refresh
+        ));
         assert!(matches!(
             parse_pipe_command("announce flowspec destination-port =80 then discard").unwrap(),
             PipeCommand::FlowSpec(cmd) if cmd.operation == Operation::Announce

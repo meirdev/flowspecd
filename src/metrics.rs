@@ -1,9 +1,26 @@
-use log::{error, info};
+//! The metrics endpoint, in the OpenMetrics text format.
+//!
+//! Nothing is counted here: the values are the kernel's counters, read when
+//! a scrape asks for them. They are exposed as counters and may reset (a
+//! rule re-created, an interface re-plugged).
+
+use std::fmt;
 use std::thread;
+
+use log::{error, info};
+use prometheus_client::collector::Collector;
+use prometheus_client::encoding::text::encode;
+use prometheus_client::encoding::{DescriptorEncoder, EncodeMetric};
+use prometheus_client::metrics::counter::ConstCounter;
+use prometheus_client::metrics::MetricType;
+use prometheus_client::registry::Registry;
 use sysinfo::Networks;
-use tiny_http::{Response, Server};
+use tiny_http::{Header, Response, Server};
 
 use crate::backend::{RuleStats, StatsSource};
+
+/// What a scrape is answered with (OpenMetrics 1.0)
+const CONTENT_TYPE: &str = "application/openmetrics-text; version=1.0.0; charset=utf-8";
 
 /// Per-interface totals: rx/tx bytes, packets and errors
 #[derive(Debug, Default, PartialEq)]
@@ -35,118 +52,133 @@ fn collect_interface_metrics() -> Vec<InterfaceMetrics> {
     interfaces
 }
 
-/// Escape a label value for the Prometheus text format
-fn label_value(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-}
+/// One counter family: its name (the encoder appends `_total`), its help
+/// text, and where its value is in `T`
+type Family<T> = (&'static str, &'static str, fn(&T) -> u64);
 
-/// Append one counter family in Prometheus text exposition format
-fn write_counter<T>(
-    out: &mut String,
-    name: &str,
-    help: &str,
+const RULE_FAMILIES: [Family<RuleStats>; 4] = [
+    (
+        "flowspec_rule_matched_packets",
+        "Total packets matched by FlowSpec rule",
+        |m| m.matched_packets,
+    ),
+    (
+        "flowspec_rule_matched_bytes",
+        "Total bytes matched by FlowSpec rule",
+        |m| m.matched_bytes,
+    ),
+    (
+        "flowspec_rule_dropped_packets",
+        "Total packets dropped by FlowSpec rule (rate-limited or blocked)",
+        |m| m.dropped_packets,
+    ),
+    (
+        "flowspec_rule_dropped_bytes",
+        "Total bytes dropped by FlowSpec rule (rate-limited or blocked)",
+        |m| m.dropped_bytes,
+    ),
+];
+
+const INTERFACE_FAMILIES: [Family<InterfaceMetrics>; 6] = [
+    (
+        "network_receive_bytes",
+        "Total bytes received on network interface",
+        |i| i.rx_bytes,
+    ),
+    (
+        "network_transmit_bytes",
+        "Total bytes transmitted on network interface",
+        |i| i.tx_bytes,
+    ),
+    (
+        "network_receive_packets",
+        "Total packets received on network interface",
+        |i| i.rx_packets,
+    ),
+    (
+        "network_transmit_packets",
+        "Total packets transmitted on network interface",
+        |i| i.tx_packets,
+    ),
+    (
+        "network_receive_errors",
+        "Total receive errors on network interface",
+        |i| i.rx_errors,
+    ),
+    (
+        "network_transmit_errors",
+        "Total transmit errors on network interface",
+        |i| i.tx_errors,
+    ),
+];
+
+/// Encode `families` with one sample per item, labelled `label` with the
+/// item's name. No items: no families at all, rather than empty ones.
+fn encode_families<T>(
+    encoder: &mut DescriptorEncoder,
+    families: &[Family<T>],
     label: &str,
-    samples: &[T],
-    sample: impl Fn(&T) -> (&str, u64),
-) {
-    if samples.is_empty() {
-        return;
+    items: &[T],
+    name: fn(&T) -> &str,
+) -> fmt::Result {
+    if items.is_empty() {
+        return Ok(());
     }
-    out.push_str(&format!("# HELP {} {}\n# TYPE {} counter\n", name, help, name));
-    for item in samples {
-        let (label_text, value) = sample(item);
-        out.push_str(&format!(
-            "{}{{{}=\"{}\"}} {}\n",
-            name,
-            label,
-            label_value(label_text),
-            value
-        ));
+    for (family, help, value) in families {
+        let mut family_encoder =
+            encoder.encode_descriptor(family, help, None, MetricType::Counter)?;
+        for item in items {
+            let labels = [(label, name(item))];
+            ConstCounter::new(value(item)).encode(family_encoder.encode_family(&labels)?)?;
+        }
+    }
+    Ok(())
+}
+
+/// The rule counters of the backend and the interface counters of the
+/// system, read anew for every scrape
+struct KernelCounters {
+    rules: StatsSource,
+    interfaces: fn() -> Vec<InterfaceMetrics>,
+}
+
+impl fmt::Debug for KernelCounters {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KernelCounters").finish_non_exhaustive()
     }
 }
 
-/// Render everything served on /metrics. The values are kernel counters,
-/// so they are exposed as counters and may reset (a rule re-created, an
-/// interface re-plugged).
-fn render_metrics(rules: &[RuleStats], interfaces: &[InterfaceMetrics]) -> String {
-    let mut out = String::new();
-
-    type RuleField = fn(&RuleStats) -> u64;
-    let rule_families: [(&str, &str, RuleField); 4] = [
-        (
-            "flowspec_rule_matched_packets_total",
-            "Total packets matched by FlowSpec rule",
-            |m| m.matched_packets,
-        ),
-        (
-            "flowspec_rule_matched_bytes_total",
-            "Total bytes matched by FlowSpec rule",
-            |m| m.matched_bytes,
-        ),
-        (
-            "flowspec_rule_dropped_packets_total",
-            "Total packets dropped by FlowSpec rule (rate-limited or blocked)",
-            |m| m.dropped_packets,
-        ),
-        (
-            "flowspec_rule_dropped_bytes_total",
-            "Total bytes dropped by FlowSpec rule (rate-limited or blocked)",
-            |m| m.dropped_bytes,
-        ),
-    ];
-    for (name, help, field) in rule_families {
-        write_counter(&mut out, name, help, "rule", rules, |m| (&m.rule, field(m)));
+impl Collector for KernelCounters {
+    fn encode(&self, mut encoder: DescriptorEncoder) -> fmt::Result {
+        encode_families(&mut encoder, &RULE_FAMILIES, "rule", &(self.rules)(), |m| {
+            &m.rule
+        })?;
+        encode_families(
+            &mut encoder,
+            &INTERFACE_FAMILIES,
+            "interface",
+            &(self.interfaces)(),
+            |i| &i.name,
+        )
     }
+}
 
-    type InterfaceField = fn(&InterfaceMetrics) -> u64;
-    let interface_families: [(&str, &str, InterfaceField); 6] = [
-        (
-            "network_receive_bytes_total",
-            "Total bytes received on network interface",
-            |i| i.rx_bytes,
-        ),
-        (
-            "network_transmit_bytes_total",
-            "Total bytes transmitted on network interface",
-            |i| i.tx_bytes,
-        ),
-        (
-            "network_receive_packets_total",
-            "Total packets received on network interface",
-            |i| i.rx_packets,
-        ),
-        (
-            "network_transmit_packets_total",
-            "Total packets transmitted on network interface",
-            |i| i.tx_packets,
-        ),
-        (
-            "network_receive_errors_total",
-            "Total receive errors on network interface",
-            |i| i.rx_errors,
-        ),
-        (
-            "network_transmit_errors_total",
-            "Total transmit errors on network interface",
-            |i| i.tx_errors,
-        ),
-    ];
-    for (name, help, field) in interface_families {
-        write_counter(&mut out, name, help, "interface", interfaces, |i| {
-            (&i.name, field(i))
-        });
-    }
-
-    out
+/// Render everything served on /metrics
+fn render(registry: &Registry) -> Result<String, fmt::Error> {
+    let mut body = String::new();
+    encode(&mut body, registry)?;
+    Ok(body)
 }
 
 /// Start the metrics HTTP server on the given address and port. Rule
 /// counters are read from `rule_stats` on every scrape.
 pub fn start_server(address: &str, port: u16, rule_stats: StatsSource) {
     let addr = format!("{}:{}", address, port);
+    let mut registry = Registry::default();
+    registry.register_collector(Box::new(KernelCounters {
+        rules: rule_stats,
+        interfaces: collect_interface_metrics,
+    }));
 
     thread::spawn(move || {
         let server = match Server::http(&addr) {
@@ -156,21 +188,22 @@ pub fn start_server(address: &str, port: u16, rule_stats: StatsSource) {
                 return;
             }
         };
+        let content_type = Header::from_bytes(&b"Content-Type"[..], CONTENT_TYPE.as_bytes())
+            .expect("static header is valid");
 
         info!("Metrics server listening on http://{}/metrics", addr);
 
         for request in server.incoming_requests() {
-            let response = if request.url() == "/metrics" {
-                let body = render_metrics(&rule_stats(), &collect_interface_metrics());
-                Response::from_string(body).with_header(
-                    tiny_http::Header::from_bytes(
-                        &b"Content-Type"[..],
-                        &b"text/plain; version=0.0.4; charset=utf-8"[..],
-                    )
-                    .expect("static header is valid"),
-                )
-            } else {
+            let response = if request.url() != "/metrics" {
                 Response::from_string("Not Found").with_status_code(404)
+            } else {
+                match render(&registry) {
+                    Ok(body) => Response::from_string(body).with_header(content_type.clone()),
+                    Err(e) => {
+                        error!("Failed to encode the metrics: {}", e);
+                        Response::from_string("Internal Server Error").with_status_code(500)
+                    }
+                }
             };
 
             let _ = request.respond(response);
@@ -182,6 +215,23 @@ pub fn start_server(address: &str, port: u16, rule_stats: StatsSource) {
 mod tests {
     use super::*;
 
+    fn text(rules: Vec<RuleStats>, interfaces: fn() -> Vec<InterfaceMetrics>) -> String {
+        let mut registry = Registry::default();
+        registry.register_collector(Box::new(KernelCounters {
+            rules: Box::new(move || rules.clone()),
+            interfaces,
+        }));
+        render(&registry).unwrap()
+    }
+
+    fn interfaces() -> Vec<InterfaceMetrics> {
+        vec![InterfaceMetrics {
+            name: "eth\"0".to_string(),
+            rx_bytes: 5,
+            ..Default::default()
+        }]
+    }
+
     #[test]
     fn test_render_metrics() {
         let rules = vec![RuleStats {
@@ -191,22 +241,27 @@ mod tests {
             dropped_packets: 40,
             dropped_bytes: 3600,
         }];
-        let interfaces = vec![InterfaceMetrics {
-            name: "eth\"0".to_string(),
-            rx_bytes: 5,
-            ..Default::default()
-        }];
-        let text = render_metrics(&rules, &interfaces);
+        let text = text(rules, interfaces);
 
-        assert!(text.contains("# TYPE flowspec_rule_matched_packets_total counter\n"));
+        assert!(text.contains("# TYPE flowspec_rule_matched_packets counter\n"));
         assert!(text.contains("flowspec_rule_matched_packets_total{rule=\"fs_aa\"} 100\n"));
         assert!(text.contains("flowspec_rule_dropped_bytes_total{rule=\"fs_aa\"} 3600\n"));
         // Label values are escaped
         assert!(text.contains("network_receive_bytes_total{interface=\"eth\\\"0\"} 5\n"));
         // Every sample line belongs to a declared family
         assert_eq!(text.matches("# TYPE ").count(), 10);
+        assert_eq!(
+            text.lines().filter(|line| !line.starts_with('#')).count(),
+            10
+        );
+        assert!(text.ends_with("# EOF\n"));
+    }
 
-        // No rules: no rule families at all, rather than empty ones
-        assert!(!render_metrics(&[], &interfaces).contains("flowspec_rule"));
+    #[test]
+    fn test_no_rules_no_rule_families() {
+        let text = text(Vec::new(), interfaces);
+        assert!(!text.contains("flowspec_rule"));
+        assert!(text.contains("network_receive_bytes_total"));
+        assert_eq!(self::text(Vec::new(), Vec::new), "# EOF\n");
     }
 }

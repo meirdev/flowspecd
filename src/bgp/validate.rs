@@ -133,259 +133,365 @@ fn parse_as_path(value: &[u8], four_octet: bool) -> Option<Vec<(u8, Vec<u32>)>> 
     rest.is_empty().then_some(segments)
 }
 
-/// Validate the path attributes of an UPDATE received on a session
-/// described by `ctx`.
-pub fn check_attributes(data: &[u8], ctx: &AttrContext) -> AttrCheck {
-    let mut attrs: Vec<PathAttribute> = Vec::new();
-    let mut seen = [false; 256];
-    // The first reason found for withdrawing the announced routes
-    let mut withdraw: Option<String> = None;
-    let mut as_path: Option<Vec<(u8, Vec<u32>)>> = None;
-    let mut has_reach = false;
+/// A session reset decided while checking the attributes
+struct Reset {
+    subcode: u8,
+    data: Vec<u8>,
+    reason: String,
+}
 
-    let mut rest = data;
-    while !rest.is_empty() {
-        // --- framing ---------------------------------------------------
-        let header_len = match rest {
-            [flags, _, ..] if flags & FLAG_EXTENDED_LENGTH != 0 => 4,
-            _ => 3,
-        };
-        let length = match (rest.len() >= header_len, header_len) {
-            (false, _) => None,
-            (true, 4) => Some(u16::from_be_bytes([rest[2], rest[3]]) as usize),
-            (true, _) => Some(rest[2] as usize),
-        };
-        let total = length.map(|l| header_len + l).filter(|t| *t <= rest.len());
-        let Some(total) = total else {
-            // The attributes after this point cannot be located. That only
-            // costs this UPDATE's routes if they are already in hand, which
-            // is why MP_REACH_NLRI is to be sent first (RFC 7606 Section
-            // 5.1); otherwise it is not known what to withdraw.
-            let reason = "path attribute runs past the end of the attributes".to_string();
-            if has_reach {
-                withdraw.get_or_insert(reason);
-                break;
-            }
-            return AttrCheck::Reset {
-                subcode: MALFORMED_ATTRIBUTE_LIST,
-                data: vec![],
-                reason,
-            };
-        };
+/// One path attribute as it is in the UPDATE
+struct RawAttribute<'a> {
+    /// The whole attribute, header included
+    raw: &'a [u8],
+    flags: u8,
+    type_code: u8,
+    value: &'a [u8],
+}
 
-        let raw = &rest[..total];
-        let (flags, type_code) = (raw[0], raw[1]);
-        let value = &raw[header_len..];
-        rest = &rest[total..];
+impl<'a> RawAttribute<'a> {
+    /// Split the first attribute off `data`. `None` if its header or its
+    /// value runs past the end.
+    fn split(data: &'a [u8]) -> Option<(Self, &'a [u8])> {
+        let (flags, type_code) = match data {
+            [flags, type_code, ..] => (*flags, *type_code),
+            _ => return None,
+        };
+        let (header_len, length) = if flags & FLAG_EXTENDED_LENGTH != 0 {
+            (
+                4,
+                usize::from(u16::from_be_bytes([*data.get(2)?, *data.get(3)?])),
+            )
+        } else {
+            (3, usize::from(*data.get(2)?))
+        };
+        let (raw, rest) = data.split_at_checked(header_len + length)?;
+        let attribute = Self {
+            raw,
+            flags,
+            type_code,
+            value: &raw[header_len..],
+        };
+        Some((attribute, rest))
+    }
 
-        let is_mp = matches!(
-            AttrTypeCode::from_u8(type_code),
+    fn kind(&self) -> Option<AttrTypeCode> {
+        AttrTypeCode::from_u8(self.type_code)
+    }
+
+    /// MP_REACH_NLRI or MP_UNREACH_NLRI. They say which routes the UPDATE
+    /// is about, so an error in one cannot be answered by withdrawing those
+    /// routes and resets the session instead (RFC 7606 Section 5.3).
+    fn is_mp(&self) -> bool {
+        matches!(
+            self.kind(),
             Some(AttrTypeCode::MpReachNlri) | Some(AttrTypeCode::MpUnreachNlri)
-        );
+        )
+    }
+}
 
-        // --- flags (RFC 4271 Section 6.3, RFC 7606 Section 3 c) -----------
-        match expected_flags(type_code) {
-            Some(expected) if flags & (FLAG_OPTIONAL | FLAG_TRANSITIVE) != expected => {
-                let reason = format!("attribute {} has flags {:#04x}", type_code, flags);
-                if is_mp {
-                    return AttrCheck::Reset {
-                        subcode: ATTRIBUTE_FLAGS_ERROR,
-                        data: raw.to_vec(),
-                        reason,
-                    };
+/// The state of one pass over the attributes of an UPDATE
+struct Checker<'a> {
+    ctx: &'a AttrContext,
+    /// The attributes that passed
+    attrs: Vec<PathAttribute>,
+    /// Attribute types met so far
+    seen: [bool; 256],
+    /// The first reason found for withdrawing the announced routes
+    withdraw: Option<String>,
+    /// The AS_PATH, per segment
+    as_path: Option<Vec<(u8, Vec<u32>)>>,
+    /// The UPDATE announces FlowSpec routes
+    has_reach: bool,
+}
+
+impl<'a> Checker<'a> {
+    fn new(ctx: &'a AttrContext) -> Self {
+        Self {
+            ctx,
+            attrs: Vec::new(),
+            seen: [false; 256],
+            withdraw: None,
+            as_path: None,
+            has_reach: false,
+        }
+    }
+
+    /// Note a reason to treat the UPDATE as a withdrawal; the first counts
+    fn withdraw(&mut self, reason: String) {
+        self.withdraw.get_or_insert(reason);
+    }
+
+    fn bad_length(&mut self, what: &str, value: &[u8]) {
+        self.withdraw(format!("{} has length {}", what, value.len()));
+    }
+
+    /// Check every attribute in `data`
+    fn check_all(&mut self, data: &[u8]) -> Result<(), Reset> {
+        let mut rest = data;
+        while !rest.is_empty() {
+            let Some((attr, tail)) = RawAttribute::split(rest) else {
+                // The attributes after this point cannot be located. That
+                // only costs this UPDATE's routes if they are already in
+                // hand, which is why MP_REACH_NLRI is to be sent first
+                // (RFC 7606 Section 5.1); otherwise it is not known what
+                // to withdraw.
+                let reason = "path attribute runs past the end of the attributes".to_string();
+                if self.has_reach {
+                    self.withdraw(reason);
+                    return Ok(());
                 }
-                withdraw.get_or_insert(reason);
-                continue;
+                return Err(Reset {
+                    subcode: MALFORMED_ATTRIBUTE_LIST,
+                    data: vec![],
+                    reason,
+                });
+            };
+            rest = tail;
+
+            if self.check_flags(&attr)? && self.check_first(&attr)? {
+                self.check_value(&attr)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Flags (RFC 4271 Section 6.3, RFC 7606 Section 3 c). `false` if the
+    /// attribute is to be left out.
+    fn check_flags(&mut self, attr: &RawAttribute) -> Result<bool, Reset> {
+        match expected_flags(attr.type_code) {
+            Some(expected) if attr.flags & (FLAG_OPTIONAL | FLAG_TRANSITIVE) != expected => {
+                let reason = format!("attribute {} has flags {:#04x}", attr.type_code, attr.flags);
+                if attr.is_mp() {
+                    return Err(Reset {
+                        subcode: ATTRIBUTE_FLAGS_ERROR,
+                        data: attr.raw.to_vec(),
+                        reason,
+                    });
+                }
+                self.withdraw(reason);
+                Ok(false)
             }
             // Not recognised and not optional: a well-known attribute this
             // speaker does not know
-            None if flags & FLAG_OPTIONAL == 0 => {
-                return AttrCheck::Reset {
-                    subcode: UNRECOGNIZED_WELL_KNOWN,
-                    data: raw.to_vec(),
-                    reason: format!("unrecognized well-known attribute {}", type_code),
-                };
-            }
-            _ => {}
+            None if attr.flags & FLAG_OPTIONAL == 0 => Err(Reset {
+                subcode: UNRECOGNIZED_WELL_KNOWN,
+                data: attr.raw.to_vec(),
+                reason: format!("unrecognized well-known attribute {}", attr.type_code),
+            }),
+            _ => Ok(true),
         }
+    }
 
-        // --- duplicates (RFC 7606 Section 3 g) --------------------------
-        if std::mem::replace(&mut seen[type_code as usize], true) {
-            if is_mp {
-                return AttrCheck::Reset {
-                    subcode: MALFORMED_ATTRIBUTE_LIST,
-                    data: vec![],
-                    reason: format!("attribute {} appears twice", type_code),
-                };
-            }
-            // All but the first are discarded
-            continue;
+    /// Duplicates (RFC 7606 Section 3 g): all but the first of a type are
+    /// discarded. `false` if this is not the first.
+    fn check_first(&mut self, attr: &RawAttribute) -> Result<bool, Reset> {
+        let repeated = std::mem::replace(&mut self.seen[attr.type_code as usize], true);
+        if repeated && attr.is_mp() {
+            return Err(Reset {
+                subcode: MALFORMED_ATTRIBUTE_LIST,
+                data: vec![],
+                reason: format!("attribute {} appears twice", attr.type_code),
+            });
         }
+        Ok(!repeated)
+    }
 
-        // --- value (RFC 7606 Section 7) -----------------------------------
+    /// The value (RFC 7606 Section 7)
+    fn check_value(&mut self, attr: &RawAttribute) -> Result<(), Reset> {
+        let value = attr.value;
         let fixed = |n: usize| value.len() == n;
         let be32 = || u32::from_be_bytes([value[0], value[1], value[2], value[3]]);
-        let mut bad = |what: &str| {
-            withdraw.get_or_insert(format!("{} has length {}", what, value.len()));
-        };
 
-        match AttrTypeCode::from_u8(type_code) {
+        match attr.kind() {
             Some(AttrTypeCode::Origin) => {
                 if !fixed(1) {
-                    bad("ORIGIN");
+                    self.bad_length("ORIGIN", value);
                 } else if value[0] > 2 {
-                    withdraw.get_or_insert(format!("ORIGIN has undefined value {}", value[0]));
+                    self.withdraw(format!("ORIGIN has undefined value {}", value[0]));
                 } else {
-                    attrs.push(PathAttribute::Origin(value[0]));
+                    self.attrs.push(PathAttribute::Origin(value[0]));
                 }
             }
-            Some(AttrTypeCode::AsPath) => match parse_as_path(value, ctx.four_octet_as) {
+            Some(AttrTypeCode::AsPath) => match parse_as_path(value, self.ctx.four_octet_as) {
                 Some(segments) => {
-                    as_path = Some(segments);
-                    attrs.push(PathAttribute::AsPath(value.to_vec()));
+                    self.as_path = Some(segments);
+                    self.attrs.push(PathAttribute::AsPath(value.to_vec()));
                 }
                 None => {
-                    withdraw.get_or_insert("malformed AS_PATH".to_string());
+                    self.withdraw("malformed AS_PATH".to_string());
                 }
             },
             Some(AttrTypeCode::NextHop) => match fixed(4) {
-                true => attrs.push(PathAttribute::NextHop(be32())),
-                false => bad("NEXT_HOP"),
+                true => self.attrs.push(PathAttribute::NextHop(be32())),
+                false => self.bad_length("NEXT_HOP", value),
             },
             Some(AttrTypeCode::Med) => match fixed(4) {
-                true => attrs.push(PathAttribute::Med(be32())),
-                false => bad("MULTI_EXIT_DISC"),
+                true => self.attrs.push(PathAttribute::Med(be32())),
+                false => self.bad_length("MULTI_EXIT_DISC", value),
             },
             Some(AttrTypeCode::LocalPref) => {
                 // From an external peer it is discarded, valid or not
-                if !ctx.ebgp() {
+                if !self.ctx.ebgp() {
                     match fixed(4) {
-                        true => attrs.push(PathAttribute::LocalPref(be32())),
-                        false => bad("LOCAL_PREF"),
+                        true => self.attrs.push(PathAttribute::LocalPref(be32())),
+                        false => self.bad_length("LOCAL_PREF", value),
                     }
                 }
             }
             // A bad length only costs the attribute itself
             Some(AttrTypeCode::AtomicAggregate) => {
                 if fixed(0) {
-                    attrs.push(PathAttribute::AtomicAggregate);
+                    self.attrs.push(PathAttribute::AtomicAggregate);
                 }
             }
             Some(AttrTypeCode::Communities) => {
-                if value.is_empty() || value.len() % 4 != 0 {
-                    bad("COMMUNITIES");
+                if value.is_empty() || !value.len().is_multiple_of(4) {
+                    self.bad_length("COMMUNITIES", value);
                 } else {
-                    attrs.push(PathAttribute::Communities(
+                    self.attrs.push(PathAttribute::Communities(
                         value
-                            .chunks_exact(4)
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
                             .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
                             .collect(),
                     ));
                 }
             }
             Some(AttrTypeCode::ExtendedCommunities) => {
-                if value.is_empty() || value.len() % 8 != 0 {
-                    bad("EXTENDED_COMMUNITIES");
+                if value.is_empty() || !value.len().is_multiple_of(8) {
+                    self.bad_length("EXTENDED_COMMUNITIES", value);
                 } else {
-                    attrs.push(PathAttribute::ExtendedCommunities(value.to_vec()));
+                    self.attrs
+                        .push(PathAttribute::ExtendedCommunities(value.to_vec()));
                 }
             }
-            // The NLRI of these two say which routes the UPDATE is about;
-            // if they cannot be read, nothing can be withdrawn selectively
-            // (RFC 7606 Section 5.3)
             Some(AttrTypeCode::MpReachNlri) | Some(AttrTypeCode::MpUnreachNlri) => {
-                let family = match value {
-                    [afi_hi, afi_lo, safi, ..] => Some((
-                        Afi::from_u16(u16::from_be_bytes([*afi_hi, *afi_lo])),
-                        Safi::from_u8(*safi),
-                    )),
-                    _ => None,
-                };
-                let reset = |reason: String| AttrCheck::Reset {
-                    subcode: OPTIONAL_ATTRIBUTE_ERROR,
-                    data: raw.to_vec(),
-                    reason,
-                };
-                match family {
-                    None => return reset(format!("attribute {} is truncated", type_code)),
-                    // A family this speaker does not model is carried along
-                    Some((None, _)) | Some((_, None)) => attrs.push(PathAttribute::Unknown {
-                        type_code,
-                        data: value.to_vec(),
-                    }),
-                    Some(_) if type_code == AttrTypeCode::MpReachNlri as u8 => {
-                        let reach = match MpReachNlri::from_bytes(value) {
-                            Ok(reach) => reach,
-                            Err(e) => return reset(e.to_string()),
-                        };
-                        if reach.is_flowspec() {
-                            if let Err(e) = reach.parse_flowspec() {
-                                return reset(format!("malformed FlowSpec NLRI: {}", e));
-                            }
-                            has_reach = true;
-                        }
-                        attrs.push(PathAttribute::MpReachNlri(reach));
-                    }
-                    Some(_) => {
-                        let unreach = match MpUnreachNlri::from_bytes(value) {
-                            Ok(unreach) => unreach,
-                            Err(e) => return reset(e.to_string()),
-                        };
-                        if unreach.is_flowspec() {
-                            if let Err(e) = unreach.parse_flowspec() {
-                                return reset(format!("malformed FlowSpec NLRI: {}", e));
-                            }
-                        }
-                        attrs.push(PathAttribute::MpUnreachNlri(unreach));
-                    }
-                }
+                self.check_mp(attr)?;
             }
             Some(AttrTypeCode::Aggregator) | Some(AttrTypeCode::LargeCommunities) | None => {
-                attrs.push(PathAttribute::Unknown {
-                    type_code,
+                self.attrs.push(PathAttribute::Unknown {
+                    type_code: attr.type_code,
                     data: value.to_vec(),
                 });
             }
         }
+        Ok(())
     }
 
-    // --- what an announcement must carry -----------------------------------
-    // (RFC 4271 Section 5, RFC 7606 Section 3 d). An UPDATE that only
-    // withdraws needs no attributes at all.
-    if has_reach && withdraw.is_none() {
-        let has = |code: AttrTypeCode| seen[code as usize];
-        if !has(AttrTypeCode::Origin) {
-            withdraw = Some("ORIGIN is missing".to_string());
-        } else if !has(AttrTypeCode::AsPath) {
-            withdraw = Some("AS_PATH is missing".to_string());
-        } else if !ctx.ebgp() && !has(AttrTypeCode::LocalPref) {
-            withdraw = Some("LOCAL_PREF is missing on an internal session".to_string());
-        } else if let Some(segments) = &as_path {
-            let numbers = || segments.iter().flat_map(|(_, numbers)| numbers.iter().copied());
-            if ctx.ebgp() {
-                // The neighbour's AS must be the left-most one (RFC 4271
-                // Section 6.3; required for FlowSpec by RFC 8955 Section 6)
-                let leftmost = segments
-                    .first()
-                    .filter(|(segment_type, _)| *segment_type == AS_SEQUENCE)
-                    .and_then(|(_, numbers)| numbers.first().copied());
-                if leftmost != Some(ctx.peer_as) {
-                    withdraw = Some(format!(
-                        "AS_PATH does not start with the peer's AS {}",
-                        ctx.peer_as
-                    ));
+    /// MP_REACH_NLRI and MP_UNREACH_NLRI
+    fn check_mp(&mut self, attr: &RawAttribute) -> Result<(), Reset> {
+        let value = attr.value;
+        let family = match value {
+            [afi_hi, afi_lo, safi, ..] => Some((
+                Afi::from_u16(u16::from_be_bytes([*afi_hi, *afi_lo])),
+                Safi::from_u8(*safi),
+            )),
+            _ => None,
+        };
+        let reset = |reason: String| Reset {
+            subcode: OPTIONAL_ATTRIBUTE_ERROR,
+            data: attr.raw.to_vec(),
+            reason,
+        };
+        match family {
+            None => return Err(reset(format!("attribute {} is truncated", attr.type_code))),
+            // A family this speaker does not model is carried along
+            Some((None, _)) | Some((_, None)) => self.attrs.push(PathAttribute::Unknown {
+                type_code: attr.type_code,
+                data: value.to_vec(),
+            }),
+            Some(_) if attr.type_code == AttrTypeCode::MpReachNlri as u8 => {
+                let reach = match MpReachNlri::from_bytes(value) {
+                    Ok(reach) => reach,
+                    Err(e) => return Err(reset(e.to_string())),
+                };
+                if reach.is_flowspec() {
+                    if let Err(e) = reach.parse_flowspec() {
+                        return Err(reset(format!("malformed FlowSpec NLRI: {}", e)));
+                    }
+                    self.has_reach = true;
                 }
+                self.attrs.push(PathAttribute::MpReachNlri(reach));
             }
-            // Our own AS in the path is a loop (RFC 4271 Section 9.1.2)
-            if withdraw.is_none() && numbers().any(|asn| asn == ctx.local_as) {
-                withdraw = Some(format!("AS_PATH contains our own AS {}", ctx.local_as));
+            Some(_) => {
+                let unreach = match MpUnreachNlri::from_bytes(value) {
+                    Ok(unreach) => unreach,
+                    Err(e) => return Err(reset(e.to_string())),
+                };
+                if unreach.is_flowspec() {
+                    if let Err(e) = unreach.parse_flowspec() {
+                        return Err(reset(format!("malformed FlowSpec NLRI: {}", e)));
+                    }
+                }
+                self.attrs.push(PathAttribute::MpUnreachNlri(unreach));
             }
         }
+        Ok(())
     }
 
-    match withdraw {
-        Some(reason) => AttrCheck::TreatAsWithdraw { attrs, reason },
-        None => AttrCheck::Accept(attrs),
+    /// What is wrong with the UPDATE as an announcement, if anything: a
+    /// mandatory attribute missing (RFC 4271 Section 5, RFC 7606 Section
+    /// 3 d) or an AS_PATH that cannot be accepted
+    fn announcement_fault(&self) -> Option<String> {
+        let has = |code: AttrTypeCode| self.seen[code as usize];
+        if !has(AttrTypeCode::Origin) {
+            return Some("ORIGIN is missing".to_string());
+        }
+        if !has(AttrTypeCode::AsPath) {
+            return Some("AS_PATH is missing".to_string());
+        }
+        if !self.ctx.ebgp() && !has(AttrTypeCode::LocalPref) {
+            return Some("LOCAL_PREF is missing on an internal session".to_string());
+        }
+
+        let segments = self.as_path.as_ref()?;
+        if self.ctx.ebgp() {
+            // The neighbour's AS must be the left-most one (RFC 4271
+            // Section 6.3; required for FlowSpec by RFC 8955 Section 6)
+            let leftmost = segments
+                .first()
+                .filter(|(segment_type, _)| *segment_type == AS_SEQUENCE)
+                .and_then(|(_, numbers)| numbers.first().copied());
+            if leftmost != Some(self.ctx.peer_as) {
+                return Some(format!(
+                    "AS_PATH does not start with the peer's AS {}",
+                    self.ctx.peer_as
+                ));
+            }
+        }
+        // Our own AS in the path is a loop (RFC 4271 Section 9.1.2)
+        let looped = segments
+            .iter()
+            .flat_map(|(_, numbers)| numbers)
+            .any(|asn| *asn == self.ctx.local_as);
+        looped.then(|| format!("AS_PATH contains our own AS {}", self.ctx.local_as))
+    }
+}
+
+/// Validate the path attributes of an UPDATE received on a session
+/// described by `ctx`.
+pub fn check_attributes(data: &[u8], ctx: &AttrContext) -> AttrCheck {
+    let mut checker = Checker::new(ctx);
+    if let Err(reset) = checker.check_all(data) {
+        return AttrCheck::Reset {
+            subcode: reset.subcode,
+            data: reset.data,
+            reason: reset.reason,
+        };
+    }
+    // An UPDATE that only withdraws needs no attributes at all
+    if checker.has_reach && checker.withdraw.is_none() {
+        checker.withdraw = checker.announcement_fault();
+    }
+
+    match checker.withdraw {
+        Some(reason) => AttrCheck::TreatAsWithdraw {
+            attrs: checker.attrs,
+            reason,
+        },
+        None => AttrCheck::Accept(checker.attrs),
     }
 }
 
@@ -438,7 +544,10 @@ mod tests {
         assert!(accepted(&check(&EBGP, &[REACH, ORIGIN, AS_PATH, DISCARD])));
         // Attribute order does not matter on receipt
         assert!(accepted(&check(&EBGP, &[ORIGIN, AS_PATH, REACH, DISCARD])));
-        assert!(accepted(&check(&IBGP, &[REACH, ORIGIN, EMPTY_AS_PATH, LOCAL_PREF])));
+        assert!(accepted(&check(
+            &IBGP,
+            &[REACH, ORIGIN, EMPTY_AS_PATH, LOCAL_PREF]
+        )));
         // A withdrawal needs nothing else, and End-of-RIB is one attribute
         assert!(accepted(&check(&EBGP, &[UNREACH])));
         assert!(accepted(&check(&EBGP, &[&[0x80, 15, 3, 0, 1, 133]])));
@@ -460,27 +569,49 @@ mod tests {
         let AttrCheck::TreatAsWithdraw { attrs, reason } = check(&EBGP, &[REACH, AS_PATH]) else {
             panic!("expected treat-as-withdraw");
         };
-        assert!(attrs.iter().any(|a| matches!(a, PathAttribute::MpReachNlri(_))));
+        assert!(attrs
+            .iter()
+            .any(|a| matches!(a, PathAttribute::MpReachNlri(_))));
         assert_eq!(reason, "ORIGIN is missing");
     }
 
     #[test]
     fn test_attribute_flags() {
         // ORIGIN flagged optional
-        assert!(withdrawn(&check(&EBGP, &[REACH, &[0xC0, 1, 1, 0], AS_PATH])));
+        assert!(withdrawn(&check(
+            &EBGP,
+            &[REACH, &[0xC0, 1, 1, 0], AS_PATH]
+        )));
         // Extended communities flagged well-known
         assert!(withdrawn(&check(
             &EBGP,
-            &[REACH, ORIGIN, AS_PATH, &[0x40, 16, 8, 0x80, 6, 0, 0, 0, 0, 0, 0]]
+            &[
+                REACH,
+                ORIGIN,
+                AS_PATH,
+                &[0x40, 16, 8, 0x80, 6, 0, 0, 0, 0, 0, 0]
+            ]
         )));
         // The partial bit and extended length are not part of the check
         assert!(accepted(&check(
             &EBGP,
-            &[REACH, ORIGIN, AS_PATH, &[0xF0, 16, 0, 8, 0x80, 6, 0, 0, 0, 0, 0, 0]]
+            &[
+                REACH,
+                ORIGIN,
+                AS_PATH,
+                &[0xF0, 16, 0, 8, 0x80, 6, 0, 0, 0, 0, 0, 0]
+            ]
         )));
 
         // MP_REACH_NLRI flagged transitive: the routes cannot be trusted
-        let result = check(&EBGP, &[&[0xC0, 14, 9, 0, 1, 133, 0, 0, 3, 5, 0x81, 80], ORIGIN, AS_PATH]);
+        let result = check(
+            &EBGP,
+            &[
+                &[0xC0, 14, 9, 0, 1, 133, 0, 0, 3, 5, 0x81, 80],
+                ORIGIN,
+                AS_PATH,
+            ],
+        );
         assert_eq!(reset_subcode(&result), Some(ATTRIBUTE_FLAGS_ERROR));
         // ...and the NOTIFICATION carries the attribute
         assert!(matches!(result, AttrCheck::Reset { data, .. } if data.len() == 12));
@@ -489,7 +620,10 @@ mod tests {
     #[test]
     fn test_unrecognized_attributes() {
         // Optional and unknown: carried along
-        assert!(accepted(&check(&EBGP, &[REACH, ORIGIN, AS_PATH, &[0xC0, 99, 2, 1, 2]])));
+        assert!(accepted(&check(
+            &EBGP,
+            &[REACH, ORIGIN, AS_PATH, &[0xC0, 99, 2, 1, 2]]
+        )));
         // Well-known and unknown
         let result = check(&EBGP, &[REACH, ORIGIN, AS_PATH, &[0x40, 99, 2, 1, 2]]);
         assert_eq!(reset_subcode(&result), Some(UNRECOGNIZED_WELL_KNOWN));
@@ -499,7 +633,8 @@ mod tests {
     fn test_duplicate_attributes() {
         // The second set of actions is discarded, not merged
         let rate: &[u8] = &[0xC0, 16, 8, 0x80, 6, 0, 0, 0x44, 0x7A, 0, 0];
-        let AttrCheck::Accept(attrs) = check(&EBGP, &[REACH, ORIGIN, AS_PATH, DISCARD, rate]) else {
+        let AttrCheck::Accept(attrs) = check(&EBGP, &[REACH, ORIGIN, AS_PATH, DISCARD, rate])
+        else {
             panic!("expected accept");
         };
         let communities: Vec<_> = attrs
@@ -507,7 +642,9 @@ mod tests {
             .filter(|a| matches!(a, PathAttribute::ExtendedCommunities(_)))
             .collect();
         assert_eq!(communities.len(), 1);
-        assert!(matches!(communities[0], PathAttribute::ExtendedCommunities(c) if c[4..] == [0; 4]));
+        assert!(
+            matches!(communities[0], PathAttribute::ExtendedCommunities(c) if c[4..] == [0; 4])
+        );
 
         // A second MP_REACH_NLRI makes it unclear which routes are meant
         let result = check(&EBGP, &[REACH, REACH, ORIGIN, AS_PATH]);
@@ -519,37 +656,50 @@ mod tests {
     #[test]
     fn test_malformed_values_withdraw_the_routes() {
         let cases: &[&[u8]] = &[
-            &[0x40, 1, 2, 0, 0],                // ORIGIN of two octets
-            &[0x40, 1, 1, 3],                   // ORIGIN value 3
-            &[0x40, 3, 3, 10, 0, 0],            // NEXT_HOP of three octets
-            &[0x80, 4, 2, 0, 1],                // MED of two octets
-            &[0xC0, 8, 3, 0, 0, 1],             // COMMUNITIES not a multiple of 4
-            &[0xC0, 8, 0],                      // empty COMMUNITIES
-            &[0xC0, 16, 4, 0x80, 6, 0, 0],      // EXTENDED_COMMUNITIES of four octets
-            &[0xC0, 16, 0],                     // empty EXTENDED_COMMUNITIES
+            &[0x40, 1, 2, 0, 0],           // ORIGIN of two octets
+            &[0x40, 1, 1, 3],              // ORIGIN value 3
+            &[0x40, 3, 3, 10, 0, 0],       // NEXT_HOP of three octets
+            &[0x80, 4, 2, 0, 1],           // MED of two octets
+            &[0xC0, 8, 3, 0, 0, 1],        // COMMUNITIES not a multiple of 4
+            &[0xC0, 8, 0],                 // empty COMMUNITIES
+            &[0xC0, 16, 4, 0x80, 6, 0, 0], // EXTENDED_COMMUNITIES of four octets
+            &[0xC0, 16, 0],                // empty EXTENDED_COMMUNITIES
         ];
         for bad in cases {
             let result = check(&EBGP, &[REACH, ORIGIN, AS_PATH, bad]);
             // The first two replace ORIGIN rather than add to it
-            let result = if bad[1] == 1 { check(&EBGP, &[REACH, bad, AS_PATH]) } else { result };
+            let result = if bad[1] == 1 {
+                check(&EBGP, &[REACH, bad, AS_PATH])
+            } else {
+                result
+            };
             assert!(withdrawn(&result), "{:02x?} gave {:?}", bad, result);
         }
 
         // A bad ATOMIC_AGGREGATE only loses the attribute
-        assert!(accepted(&check(&EBGP, &[REACH, ORIGIN, AS_PATH, &[0x40, 6, 1, 0]])));
+        assert!(accepted(&check(
+            &EBGP,
+            &[REACH, ORIGIN, AS_PATH, &[0x40, 6, 1, 0]]
+        )));
     }
 
     #[test]
     fn test_local_pref_from_an_external_peer_is_discarded() {
         // Well-formed or not, it is not an error and not kept
         for local_pref in [LOCAL_PREF, &[0x40, 5, 2, 0, 1]] {
-            let AttrCheck::Accept(attrs) = check(&EBGP, &[REACH, ORIGIN, AS_PATH, local_pref]) else {
+            let AttrCheck::Accept(attrs) = check(&EBGP, &[REACH, ORIGIN, AS_PATH, local_pref])
+            else {
                 panic!("expected accept");
             };
-            assert!(!attrs.iter().any(|a| matches!(a, PathAttribute::LocalPref(_))));
+            assert!(!attrs
+                .iter()
+                .any(|a| matches!(a, PathAttribute::LocalPref(_))));
         }
         // On an internal session a bad one withdraws the routes
-        assert!(withdrawn(&check(&IBGP, &[REACH, ORIGIN, EMPTY_AS_PATH, &[0x40, 5, 2, 0, 1]])));
+        assert!(withdrawn(&check(
+            &IBGP,
+            &[REACH, ORIGIN, EMPTY_AS_PATH, &[0x40, 5, 2, 0, 1]]
+        )));
     }
 
     #[test]
@@ -565,7 +715,9 @@ mod tests {
         assert!(withdrawn(&with_path(&[2, 2, 0, 0, 0xFD, 0xEA])));
         assert!(withdrawn(&with_path(&[2, 1, 0, 0, 0xFD, 0xEA, 7])));
         // Two segments, both sound
-        assert!(accepted(&with_path(&[2, 1, 0, 0, 0xFD, 0xEA, 1, 2, 0, 0, 0, 5, 0, 0, 0, 6])));
+        assert!(accepted(&with_path(&[
+            2, 1, 0, 0, 0xFD, 0xEA, 1, 2, 0, 0, 0, 5, 0, 0, 0, 6
+        ])));
     }
 
     #[test]
@@ -591,18 +743,36 @@ mod tests {
             }
             attr
         };
-        assert!(accepted(&check(&EBGP, &[REACH, ORIGIN, &path(&[65002, 64999])])));
+        assert!(accepted(&check(
+            &EBGP,
+            &[REACH, ORIGIN, &path(&[65002, 64999])]
+        )));
         // Someone else's AS first, or no path at all
-        assert!(withdrawn(&check(&EBGP, &[REACH, ORIGIN, &path(&[64999, 65002])])));
+        assert!(withdrawn(&check(
+            &EBGP,
+            &[REACH, ORIGIN, &path(&[64999, 65002])]
+        )));
         assert!(withdrawn(&check(&EBGP, &[REACH, ORIGIN, EMPTY_AS_PATH])));
         // An AS_SET first is not a left-most AS
-        assert!(withdrawn(&check(&EBGP, &[REACH, ORIGIN, &[0x40, 2, 6, 1, 1, 0, 0, 0xFD, 0xEA]])));
+        assert!(withdrawn(&check(
+            &EBGP,
+            &[REACH, ORIGIN, &[0x40, 2, 6, 1, 1, 0, 0, 0xFD, 0xEA]]
+        )));
 
         // Our own AS anywhere in the path is a loop, on either session type
-        assert!(withdrawn(&check(&EBGP, &[REACH, ORIGIN, &path(&[65002, 65001])])));
-        assert!(withdrawn(&check(&IBGP, &[REACH, ORIGIN, &path(&[64999, 65001]), LOCAL_PREF])));
+        assert!(withdrawn(&check(
+            &EBGP,
+            &[REACH, ORIGIN, &path(&[65002, 65001])]
+        )));
+        assert!(withdrawn(&check(
+            &IBGP,
+            &[REACH, ORIGIN, &path(&[64999, 65001]), LOCAL_PREF]
+        )));
         // An internal peer may send a path that starts anywhere
-        assert!(accepted(&check(&IBGP, &[REACH, ORIGIN, &path(&[64999]), LOCAL_PREF])));
+        assert!(accepted(&check(
+            &IBGP,
+            &[REACH, ORIGIN, &path(&[64999]), LOCAL_PREF]
+        )));
     }
 
     #[test]
@@ -633,7 +803,13 @@ mod tests {
         assert_eq!(reset_subcode(&result), Some(MALFORMED_ATTRIBUTE_LIST));
 
         // With MP_REACH_NLRI first, as RFC 7606 asks, only its routes go
-        assert!(withdrawn(&check(&EBGP, &[REACH, ORIGIN, &[0x40, 2, 60, 2, 1]])));
-        assert!(withdrawn(&check(&EBGP, &[REACH, ORIGIN, AS_PATH, &[0xD0, 16, 0]])));
+        assert!(withdrawn(&check(
+            &EBGP,
+            &[REACH, ORIGIN, &[0x40, 2, 60, 2, 1]]
+        )));
+        assert!(withdrawn(&check(
+            &EBGP,
+            &[REACH, ORIGIN, AS_PATH, &[0xD0, 16, 0]]
+        )));
     }
 }
