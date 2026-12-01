@@ -321,58 +321,38 @@ pub fn parse_command(line: &str) -> Result<Command, ParseError> {
     })
 }
 
-/// Parse match fields up to `then` or the end; returns what follows
-fn parse_match<'a, 'b>(
-    mut tokens: &'a [&'b str],
-) -> Result<(FlowSpecNlri, &'a [&'b str]), ParseError> {
-    let mut components: Vec<Component> = Vec::new();
-
-    while let Some((&field, rest)) = tokens.split_first() {
-        if field == "then" {
-            break;
-        }
-
-        let component = if field == "source" || field == "destination" {
-            let (&value, rest) = rest
-                .split_first()
-                .filter(|(value, _)| **value != "then")
-                .ok_or_else(|| ParseError::MissingValue(field.to_string()))?;
-            tokens = rest;
-            match (field, value.contains(':')) {
-                ("source", false) => Component::SourcePrefix(parse_prefix(value)?),
-                ("source", true) => Component::SourcePrefixV6(parse_prefix_v6(value)?),
-                (_, false) => Component::DestinationPrefix(parse_prefix(value)?),
-                (_, true) => Component::DestinationPrefixV6(parse_prefix_v6(value)?),
-            }
-        } else if let Some(spec) = NUMERIC_FIELDS.iter().find(|f| f.name == field) {
-            let (values, rest) = take_values(field, rest)?;
-            tokens = rest;
-            (spec.build)(parse_numeric_values(spec, values)?)
-        } else if let Some(spec) = BITMASK_FIELDS.iter().find(|f| f.name == field) {
-            let (values, rest) = take_values(field, rest)?;
-            tokens = rest;
-            (spec.build)(parse_bitmask_values(spec, values)?)
-        } else {
-            return Err(ParseError::UnknownField(field.to_string()));
+/// Parse one field and its value(s) from the tokens after the field name.
+/// Returns the component and the tokens that follow it.
+fn parse_component<'a, 'b>(
+    field: &str,
+    rest: &'a [&'b str],
+) -> Result<(Component, &'a [&'b str]), ParseError> {
+    if field == "source" || field == "destination" {
+        let (&value, rest) = rest
+            .split_first()
+            .filter(|(value, _)| **value != "then")
+            .ok_or_else(|| ParseError::MissingValue(field.to_string()))?;
+        let component = match (field, value.contains(':')) {
+            ("source", false) => Component::SourcePrefix(parse_prefix(value)?),
+            ("source", true) => Component::SourcePrefixV6(parse_prefix_v6(value)?),
+            (_, false) => Component::DestinationPrefix(parse_prefix(value)?),
+            (_, true) => Component::DestinationPrefixV6(parse_prefix_v6(value)?),
         };
-
-        // Repeating a numeric or bitmask field adds alternatives (OR)
-        match components
-            .iter_mut()
-            .find(|c| c.type_code() == component.type_code())
-        {
-            None => components.push(component),
-            Some(existing) => merge(existing, component)
-                .map_err(|_| ParseError::DuplicateField(field.to_string()))?,
-        }
+        Ok((component, rest))
+    } else if let Some(spec) = NUMERIC_FIELDS.iter().find(|f| f.name == field) {
+        let (values, rest) = take_values(field, rest)?;
+        Ok(((spec.build)(parse_numeric_values(spec, values)?), rest))
+    } else if let Some(spec) = BITMASK_FIELDS.iter().find(|f| f.name == field) {
+        let (values, rest) = take_values(field, rest)?;
+        Ok(((spec.build)(parse_bitmask_values(spec, values)?), rest))
+    } else {
+        Err(ParseError::UnknownField(field.to_string()))
     }
+}
 
-    if components.is_empty() {
-        // Would match every packet; ask for 0.0.0.0/0 explicitly instead
-        return Err(ParseError::NoComponents);
-    }
-
-    // The address family follows the prefixes; a rule without any is IPv4
+/// The address family of a rule: it follows the prefixes, and a rule
+/// without any is IPv4
+fn address_family(components: &[Component]) -> Result<Afi, ParseError> {
     let is_v6 = |c: &Component| {
         matches!(
             c,
@@ -401,7 +381,7 @@ fn parse_match<'a, 'b>(
     // IPv6 has no Don't Fragment bit; its position must be sent as zero
     // (RFC 8956 Section 3.6)
     if afi == Afi::Ipv6 {
-        for component in &components {
+        for component in components {
             if let Component::Fragment(matches) = component {
                 if matches.iter().any(|m| m.value & 0x01 != 0) {
                     return Err(ParseError::InvalidFragment(
@@ -411,6 +391,41 @@ fn parse_match<'a, 'b>(
             }
         }
     }
+
+    Ok(afi)
+}
+
+/// Parse match fields up to `then` or the end; returns what follows
+fn parse_match<'a, 'b>(
+    mut tokens: &'a [&'b str],
+) -> Result<(FlowSpecNlri, &'a [&'b str]), ParseError> {
+    let mut components: Vec<Component> = Vec::new();
+
+    while let Some((&field, rest)) = tokens.split_first() {
+        if field == "then" {
+            break;
+        }
+
+        let (component, rest) = parse_component(field, rest)?;
+        tokens = rest;
+
+        // Repeating a numeric or bitmask field adds alternatives (OR)
+        match components
+            .iter_mut()
+            .find(|c| c.type_code() == component.type_code())
+        {
+            None => components.push(component),
+            Some(existing) => merge(existing, component)
+                .map_err(|_| ParseError::DuplicateField(field.to_string()))?,
+        }
+    }
+
+    if components.is_empty() {
+        // Would match every packet; ask for 0.0.0.0/0 explicitly instead
+        return Err(ParseError::NoComponents);
+    }
+
+    let afi = address_family(&components)?;
 
     // Wire order, so the text form and the encoding agree
     components.sort_by_key(Component::type_code);
@@ -762,47 +777,15 @@ fn parse_actions(mut tokens: &[&str]) -> Result<Vec<TrafficAction>, ParseError> 
                 }
             }
             "rate-limit" => {
-                let text = value()?;
-                let rate: f32 = text
-                    .parse()
-                    .map_err(|_| ParseError::InvalidNumber(text.to_string()))?;
-                // "On encoding, the traffic-rate MUST NOT be negative"
-                // (RFC 8955 Section 7.1); NaN and infinity are not rates
-                if !rate.is_finite() || rate < 0.0 {
-                    return Err(ParseError::OutOfRange(format!("rate-limit {}", text)));
-                }
-                actions.push(TrafficAction::RateBytes { as_number: 0, rate });
+                actions.push(parse_rate_limit(value()?)?);
                 used = 2;
             }
             "mark" => {
-                let text = value()?;
-                let dscp: u8 = text
-                    .parse()
-                    .map_err(|_| ParseError::InvalidNumber(text.to_string()))?;
-                if dscp > 63 {
-                    return Err(ParseError::InvalidAction(format!(
-                        "DSCP must be 0-63, got {}",
-                        dscp
-                    )));
-                }
-                actions.push(TrafficAction::TrafficMarking { _reserved: 0, dscp });
+                actions.push(parse_mark(value()?)?);
                 used = 2;
             }
             "redirect" => {
-                let text = value()?;
-                let (asn, number) = text.split_once(':').ok_or_else(|| {
-                    ParseError::InvalidAction(format!(
-                        "redirect format should be 'asn:value', got {}",
-                        text
-                    ))
-                })?;
-                let as_number: u16 = asn
-                    .parse()
-                    .map_err(|_| ParseError::InvalidNumber(asn.to_string()))?;
-                let value: u32 = number
-                    .parse()
-                    .map_err(|_| ParseError::InvalidNumber(number.to_string()))?;
-                actions.push(TrafficAction::RedirectAs2 { as_number, value });
+                actions.push(parse_redirect(value()?)?);
                 used = 2;
             }
             other => return Err(ParseError::InvalidAction(other.to_string())),
@@ -811,6 +794,50 @@ fn parse_actions(mut tokens: &[&str]) -> Result<Vec<TrafficAction>, ParseError> 
     }
 
     Ok(actions)
+}
+
+/// `rate-limit <bytes/s>`
+fn parse_rate_limit(text: &str) -> Result<TrafficAction, ParseError> {
+    let rate: f32 = text
+        .parse()
+        .map_err(|_| ParseError::InvalidNumber(text.to_string()))?;
+    // "On encoding, the traffic-rate MUST NOT be negative" (RFC 8955
+    // Section 7.1); NaN and infinity are not rates
+    if !rate.is_finite() || rate < 0.0 {
+        return Err(ParseError::OutOfRange(format!("rate-limit {}", text)));
+    }
+    Ok(TrafficAction::RateBytes { as_number: 0, rate })
+}
+
+/// `mark <dscp>`
+fn parse_mark(text: &str) -> Result<TrafficAction, ParseError> {
+    let dscp: u8 = text
+        .parse()
+        .map_err(|_| ParseError::InvalidNumber(text.to_string()))?;
+    if dscp > 63 {
+        return Err(ParseError::InvalidAction(format!(
+            "DSCP must be 0-63, got {}",
+            dscp
+        )));
+    }
+    Ok(TrafficAction::TrafficMarking { _reserved: 0, dscp })
+}
+
+/// `redirect <asn>:<value>`
+fn parse_redirect(text: &str) -> Result<TrafficAction, ParseError> {
+    let (asn, number) = text.split_once(':').ok_or_else(|| {
+        ParseError::InvalidAction(format!(
+            "redirect format should be 'asn:value', got {}",
+            text
+        ))
+    })?;
+    let as_number: u16 = asn
+        .parse()
+        .map_err(|_| ParseError::InvalidNumber(asn.to_string()))?;
+    let value: u32 = number
+        .parse()
+        .map_err(|_| ParseError::InvalidNumber(number.to_string()))?;
+    Ok(TrafficAction::RedirectAs2 { as_number, value })
 }
 
 /// Join alternatives the way the parser reads them: bare if there is

@@ -7,8 +7,8 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::rule::{
-    AddrMatch, BitMatch, Family, RangeSet, Rule, Verdict, FRAG_DONT_FRAGMENT, FRAG_FIRST_FRAGMENT,
-    FRAG_IS_FRAGMENT, FRAG_LAST_FRAGMENT,
+    AddrMatch, BitMatch, Family, FlowMatch, RangeSet, Rule, Verdict, FRAG_DONT_FRAGMENT,
+    FRAG_FIRST_FRAGMENT, FRAG_IS_FRAGMENT, FRAG_LAST_FRAGMENT,
 };
 
 use crate::sample::Sampling;
@@ -196,7 +196,9 @@ struct NftOutput {
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum NftObject {
-    Counter { counter: NamedCounter },
+    Counter {
+        counter: NamedCounter,
+    },
     /// Everything else in the listing, which only has to parse
     Other(#[allow(dead_code)] serde::de::IgnoredAny),
 }
@@ -545,65 +547,26 @@ fn render_matches(rule: &Rule) -> Result<Vec<String>, NftError> {
     if let Some(addr) = &m.src {
         base.push(addr_expr(l3, "saddr", addr));
     }
-    // Ports, TCP flags and ICMP fields each imply a transport protocol.
-    // Fold them into the protocol component so nft gets one consistent
-    // constraint instead of statements it rejects as conflicting.
-    let icmp_proto = match m.family {
-        Family::Ipv4 => PROTO_ICMP,
-        Family::Ipv6 => PROTO_ICMPV6,
-    };
-    let has_icmp = m.icmp_type.is_some() || m.icmp_code.is_some();
-    let mut l4proto = m.protocol.clone();
-    let mut restrict = |allowed: &[u32]| {
-        let allowed = RangeSet::of(allowed);
-        l4proto = Some(match &l4proto {
-            Some(current) => current.intersect(&allowed),
-            None => allowed,
-        });
-    };
-    if m.port.is_some() || m.dst_port.is_some() || m.src_port.is_some() {
-        // Port components only match TCP and UDP; `th` alone would read the
-        // first bytes of any transport header
-        restrict(&[PROTO_TCP, PROTO_UDP]);
-    }
-    if m.tcp_flags.is_some() {
-        restrict(&[PROTO_TCP]);
-    }
-    if has_icmp {
-        restrict(&[icmp_proto]);
-    }
-    if let Some(set) = &l4proto {
-        if set.is_empty() {
-            return Err(NftError::Unsupported(
-                "protocol, port, TCP flag and ICMP components exclude each other".to_string(),
-            ));
-        }
+    if let Some(set) = transport_protocols(m)? {
         // `icmp type` / `icmpv6 type` already pin the protocol
-        if !has_icmp {
-            base.push(format!("meta l4proto {}", set_expr(set)));
+        if m.icmp_type.is_none() && m.icmp_code.is_none() {
+            base.push(format!("meta l4proto {}", set_expr(&set)));
         }
     }
-    if let Some(set) = &m.dst_port {
-        base.push(format!("th dport {}", set_expr(set)));
-    }
-    if let Some(set) = &m.src_port {
-        base.push(format!("th sport {}", set_expr(set)));
-    }
-    if let Some(set) = &m.icmp_type {
-        base.push(format!("{} type {}", icmp, set_expr(set)));
-    }
-    if let Some(set) = &m.icmp_code {
-        base.push(format!("{} code {}", icmp, set_expr(set)));
-    }
-    if let Some(set) = &m.packet_len {
-        // `meta length` is the whole IP packet in both families
-        base.push(format!("meta length {}", set_expr(set)));
-    }
-    if let Some(set) = &m.dscp {
-        base.push(format!("{} dscp {}", l3, set_expr(set)));
-    }
-    if let Some(set) = &m.flow_label {
-        base.push(format!("ip6 flowlabel {}", set_expr(set)));
+    let fields = [
+        ("th dport".to_string(), &m.dst_port),
+        ("th sport".to_string(), &m.src_port),
+        (format!("{} type", icmp), &m.icmp_type),
+        (format!("{} code", icmp), &m.icmp_code),
+        // The whole IP packet, in both families
+        ("meta length".to_string(), &m.packet_len),
+        (format!("{} dscp", l3), &m.dscp),
+        ("ip6 flowlabel".to_string(), &m.flow_label),
+    ];
+    for (field, set) in fields {
+        if let Some(set) = set {
+            base.push(format!("{} {}", field, set_expr(set)));
+        }
     }
 
     // Each of these multiplies the number of nft rules
@@ -620,23 +583,66 @@ fn render_matches(rule: &Rule) -> Result<Vec<String>, NftError> {
         alternatives = product(alternatives, options)?;
     }
     if let Some(tests) = &m.fragment {
-        let mut options: Vec<String> = Vec::new();
-        for test in tests {
-            for option in fragment_alternatives(m.family, test) {
-                if !options.contains(&option) {
-                    options.push(option);
-                }
-            }
-        }
-        if options.is_empty() {
-            return Err(NftError::Unsupported(
-                "fragment component that no packet can satisfy".to_string(),
-            ));
-        }
-        alternatives = product(alternatives, options)?;
+        alternatives = product(alternatives, fragment_options(m.family, tests)?)?;
     }
 
     Ok(alternatives)
+}
+
+/// The transport protocols a rule can match, if anything in it narrows
+/// them down.
+///
+/// Ports, TCP flags and ICMP fields each imply a transport protocol. They
+/// are folded into the protocol component so nft gets one consistent
+/// constraint instead of statements it rejects as conflicting.
+fn transport_protocols(m: &FlowMatch) -> Result<Option<RangeSet>, NftError> {
+    let mut protocols = m.protocol.clone();
+    let mut restrict = |allowed: &[u32]| {
+        let allowed = RangeSet::of(allowed);
+        protocols = Some(match &protocols {
+            Some(current) => current.intersect(&allowed),
+            None => allowed,
+        });
+    };
+    if m.port.is_some() || m.dst_port.is_some() || m.src_port.is_some() {
+        // Port components only match TCP and UDP; `th` alone would read the
+        // first bytes of any transport header
+        restrict(&[PROTO_TCP, PROTO_UDP]);
+    }
+    if m.tcp_flags.is_some() {
+        restrict(&[PROTO_TCP]);
+    }
+    if m.icmp_type.is_some() || m.icmp_code.is_some() {
+        restrict(&[match m.family {
+            Family::Ipv4 => PROTO_ICMP,
+            Family::Ipv6 => PROTO_ICMPV6,
+        }]);
+    }
+
+    match protocols {
+        Some(set) if set.is_empty() => Err(NftError::Unsupported(
+            "protocol, port, TCP flag and ICMP components exclude each other".to_string(),
+        )),
+        protocols => Ok(protocols),
+    }
+}
+
+/// The nft statements, any one of which is the fragment component `tests`
+fn fragment_options(family: Family, tests: &[BitMatch]) -> Result<Vec<String>, NftError> {
+    let mut options: Vec<String> = Vec::new();
+    for test in tests {
+        for option in fragment_alternatives(family, test) {
+            if !options.contains(&option) {
+                options.push(option);
+            }
+        }
+    }
+    if options.is_empty() {
+        return Err(NftError::Unsupported(
+            "fragment component that no packet can satisfy".to_string(),
+        ));
+    }
+    Ok(options)
 }
 
 /// Combine every existing alternative with every option
