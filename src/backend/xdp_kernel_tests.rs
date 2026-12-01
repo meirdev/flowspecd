@@ -1508,6 +1508,33 @@ fn index_by_source_and_both_families() {
     assert_eq!(h.verdict(&v6("fd00::1", "fd00::2")), XDP_PASS);
 }
 
+/// The kernel checks every path through the program before loading it and
+/// gives up after a million instructions (BPF_COMPLEXITY_LIMIT_INSNS). How
+/// many it needs depends on the kernel version, so the program has to stay
+/// well below the limit on the kernel the tests run on to load on others.
+#[test]
+#[ignore = "needs root: run with `make test-xdp`"]
+fn verifier_headroom() {
+    const LIMIT: u32 = 1_000_000;
+    let mut h = Harness::new();
+    let kernel_state = h.backend.kernel.as_mut().expect("program is loaded");
+    let info = kernel_state.program().unwrap().info().expect("program info");
+    let checked = info
+        .verified_instruction_count()
+        .expect("the kernel reports the count (Linux 5.16+)");
+    println!(
+        "verifier_headroom: {} instructions checked, {:.0}% of the limit",
+        checked,
+        f64::from(checked) * 100.0 / f64::from(LIMIT)
+    );
+    assert!(
+        checked < LIMIT / 4,
+        "the program takes {} of the verifier's {} instructions; keep it under a quarter",
+        checked,
+        LIMIT
+    );
+}
+
 /// Not a pass/fail test: prints what one packet costs against rulesets of
 /// different shapes. With the prefix index the cost follows the number of
 /// rules that could match the packet's address, not the size of the ruleset.
