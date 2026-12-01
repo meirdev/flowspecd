@@ -188,7 +188,7 @@ This shows what a rule is hitting, for example whether a mitigation rule is drop
 - The lines are logged at `info` level under the target `flowspecd::sample`, so `RUST_LOG=warn,flowspecd::sample=info` keeps only them, and `RUST_LOG=info,flowspecd::sample=off` drops them.
 - `--sample-rate 0` turns sampling off: the S bit is then ignored.
 - Sampling needs the same privileges as enforcing. If the daemon cannot set it up (with nftables: another program is already listening on the NFLOG group), it says so at startup and runs without sampling.
-- With `continue`, a packet can go through several sampled rules. nftables logs it once for each; XDP logs it once, for the first of them.
+- With `continue`, a packet can go through several sampled rules. It is logged once for each, against that rule's own allowance.
 
 A rule is IPv6 if it has an IPv6 prefix or `flow-label`; otherwise it is IPv4:
 

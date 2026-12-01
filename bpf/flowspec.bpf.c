@@ -432,8 +432,6 @@ struct cursor {
 struct fs_work {
 	struct cursor indexed;
 	struct cursor wild;
-	__u64 sample_id;   // the rule to report the packet as a sample of...
-	__u32 sample_rate; // ...at up to this many per second; 0 for no sample
 	__u8 drop;
 	__u8 set_dscp;
 	__u8 dscp;
@@ -658,7 +656,8 @@ static __always_inline void sample_packet(__u64 id, __u64 rate,
 }
 
 // Test the rule in `slot` and, if it matches, apply it: count it, charge
-// its rate limiter, note its DSCP marking and whether to sample it. Returns what a bpf_loop callback
+// its rate limiter, note its DSCP marking, report a sample. Returns what a
+// bpf_loop callback
 // returns: 1 to stop scanning, 0 to go on.
 //
 // Scanning stops at a matching rule unless the rule has the T bit, in which
@@ -674,6 +673,11 @@ static __always_inline long try_slot(struct scan *s, __u32 slot)
 		return 1;
 	if (!rule_matches(r, &s->p))
 		return 0;
+
+	// Sampling is of what the rule matched, dropped or not, and every
+	// sampled rule a packet goes through reports it
+	if (r->sample_rate)
+		sample_packet(r->id, r->sample_rate, &s->p);
 
 	int drop = r->verdict == FS_DROP;
 	if (r->verdict == FS_LIMIT_BYTES)
@@ -692,16 +696,7 @@ static __always_inline long try_slot(struct scan *s, __u32 slot)
 		}
 	}
 
-	// Sampling is of what the rule matched, dropped or not. The sample is
-	// sent once the scan is over: doing it here would have the verifier
-	// walk that code for every way a rule can match. A packet that goes
-	// through several sampled rules is reported for the first.
 	struct fs_work *res = s->w;
-	if (r->sample_rate && !res->sample_rate) {
-		res->sample_rate = r->sample_rate;
-		res->sample_id = id;
-	}
-
 	if (drop) {
 		res->drop = 1;
 		return 1;
@@ -969,7 +964,6 @@ int flowspec(struct xdp_md *ctx)
 	struct fs_work *res = bpf_map_lookup_elem(&work, &zero);
 	if (!res)
 		return XDP_PASS;
-	res->sample_rate = 0;
 	res->drop = 0;
 	res->set_dscp = 0;
 	s.w = res;
@@ -989,8 +983,6 @@ int flowspec(struct xdp_md *ctx)
 
 	// Each iteration consumes one candidate; a rule is in one list only
 	bpf_loop(indexed_count + wild_count, scan_rule, &s, 0);
-	if (res->sample_rate)
-		sample_packet(res->sample_id, res->sample_rate, p);
 	if (res->drop)
 		return XDP_DROP;
 
