@@ -2,6 +2,7 @@
 
 use log::{debug, info, warn};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use thiserror::Error;
@@ -11,13 +12,19 @@ use tokio::sync::mpsc;
 use super::command::PipeCommand;
 use super::flowspec::{FlowSpecNlri, TrafficAction};
 use super::session::{Message, Session, SessionError};
-use super::update_builder::{PathContext, UpdateBuilder};
 use super::update_builder::end_of_rib;
+use super::update_builder::{PathContext, UpdateBuilder};
 use super::validate::{check_attributes, AttrCheck, AttrContext};
 use super::{
     Afi, ErrorCode, Notification, Open, OpenOptions, PeerCapabilities, Safi, Update,
-    BGP_HEADER_LEN, BGP_MAX_MESSAGE_LEN, CEASE_HARD_RESET,
+    BGP_HEADER_LEN, BGP_MAX_MESSAGE_LEN, CEASE_ADMINISTRATIVE_SHUTDOWN, CEASE_HARD_RESET,
 };
+
+/// Finite State Machine Error subcodes: the state in which a message
+/// arrived that is not expected there (RFC 6608 Section 3)
+const FSM_UNEXPECTED_IN_OPEN_SENT: u8 = 1;
+const FSM_UNEXPECTED_IN_OPEN_CONFIRM: u8 = 2;
+const FSM_UNEXPECTED_IN_ESTABLISHED: u8 = 3;
 
 /// Action for a locally announced route given without `then`: discard
 const DEFAULT_LOCAL_ACTION: TrafficAction = TrafficAction::RateBytes {
@@ -93,15 +100,9 @@ pub enum FsmEvent {
     /// Event 19: Valid OPEN message received
     BgpOpen(Open),
     /// Event 21: BGP header error
-    BgpHeaderErr {
-        subcode: u8,
-        data: Vec<u8>,
-    },
+    BgpHeaderErr { subcode: u8, data: Vec<u8> },
     /// Event 22: OPEN message error
-    BgpOpenMsgErr {
-        subcode: u8,
-        data: Vec<u8>,
-    },
+    BgpOpenMsgErr { subcode: u8, data: Vec<u8> },
     /// Event 24: NOTIFICATION with version error
     NotifMsgVerErr,
     /// Event 25: NOTIFICATION message received
@@ -111,10 +112,7 @@ pub enum FsmEvent {
     /// Event 27: UPDATE message received
     UpdateMsg(Update),
     /// Event 28: UPDATE message error
-    UpdateMsgErr {
-        subcode: u8,
-        data: Vec<u8>,
-    },
+    UpdateMsgErr { subcode: u8, data: Vec<u8> },
 
     // === Command Events ===
     /// Command received from named pipe
@@ -700,7 +698,7 @@ impl Fsm {
             self.record_local_route(cmd);
         }
 
-        match (&self.state, event) {
+        match (self.state, event) {
             // The caller's timer: nothing changes here
             (_, FsmEvent::Wakeup) => (self.state, FsmAction::Wakeup),
 
@@ -733,7 +731,10 @@ impl Fsm {
                     Operation::Withdraw => (None, Some(cmd.flowspec)),
                 };
 
-                (FsmState::Established, FsmAction::SendUpdate { announce, withdraw })
+                (
+                    FsmState::Established,
+                    FsmAction::SendUpdate { announce, withdraw },
+                )
             }
 
             // Not established: the route is recorded and sent once it is
@@ -742,179 +743,183 @@ impl Fsm {
                 (self.state, FsmAction::None)
             }
 
-            // === Idle State ===
-            (FsmState::Idle, FsmEvent::ManualStart) => {
+            (FsmState::Idle, event) => self.in_idle(event),
+            (FsmState::Connect, event) => self.in_connect(event),
+            (FsmState::Active, event) => self.in_active(event),
+            (FsmState::OpenSent, event) => self.in_open_sent(event),
+            (FsmState::OpenConfirm, event) => self.in_open_confirm(event),
+            (FsmState::Established, event) => self.in_established(event),
+        }
+    }
+
+    /// End the session over an error: tell the peer, and count the failure
+    fn fail(&mut self, error_code: ErrorCode, subcode: u8, data: Vec<u8>) -> (FsmState, FsmAction) {
+        self.stop_all_timers();
+        self.connect_retry_counter += 1;
+        (
+            FsmState::Idle,
+            FsmAction::SendNotification {
+                error_code,
+                subcode,
+                data,
+            },
+        )
+    }
+
+    /// End the session because the operator said so: a Cease, and no
+    /// failure counted
+    fn shut_down(&mut self, subcode: u8, data: Vec<u8>) -> (FsmState, FsmAction) {
+        self.stop_all_timers();
+        self.connect_retry_counter = 0;
+        (
+            FsmState::Idle,
+            FsmAction::SendNotification {
+                error_code: ErrorCode::Cease,
+                subcode,
+                data,
+            },
+        )
+    }
+
+    /// The connection is gone or unusable, with nobody left to notify
+    fn drop_connection(&mut self) -> (FsmState, FsmAction) {
+        self.stop_all_timers();
+        self.connect_retry_counter += 1;
+        (FsmState::Idle, FsmAction::ReleaseResources)
+    }
+
+    /// The peer ended the session with a NOTIFICATION
+    fn closed_by_peer(&mut self, notification: Notification) -> (FsmState, FsmAction) {
+        self.stop_all_timers();
+        self.connect_retry_counter += 1;
+        (FsmState::Idle, FsmAction::PeerNotification(notification))
+    }
+
+    /// Events in the Idle state (RFC 4271 Section 8.2.2)
+    fn in_idle(&mut self, event: FsmEvent) -> (FsmState, FsmAction) {
+        match event {
+            FsmEvent::ManualStart => {
                 self.connect_retry_counter = 0;
                 self.start_connect_retry_timer();
                 (FsmState::Connect, FsmAction::InitiateTcp)
             }
 
-            (FsmState::Idle, FsmEvent::ManualStartWithPassiveTcp) => {
+            FsmEvent::ManualStartWithPassiveTcp => {
                 self.connect_retry_counter = 0;
                 self.start_connect_retry_timer();
                 (FsmState::Active, FsmAction::ListenTcp)
             }
 
             // Ignore other events in Idle
-            (FsmState::Idle, _) => (FsmState::Idle, FsmAction::None),
+            _ => (FsmState::Idle, FsmAction::None),
+        }
+    }
 
-            // === Connect State ===
-            (FsmState::Connect, FsmEvent::ManualStop) => {
+    /// Events in the Connect state (RFC 4271 Section 8.2.2)
+    fn in_connect(&mut self, event: FsmEvent) -> (FsmState, FsmAction) {
+        match event {
+            FsmEvent::ManualStop => {
                 self.stop_all_timers();
                 self.connect_retry_counter = 0;
                 (FsmState::Idle, FsmAction::ReleaseResources)
             }
 
-            (FsmState::Connect, FsmEvent::ConnectRetryTimerExpires) => {
+            FsmEvent::ConnectRetryTimerExpires => {
                 self.connect_retry_counter += 1;
                 self.start_connect_retry_timer();
                 (FsmState::Connect, FsmAction::InitiateTcp)
             }
 
-            (FsmState::Connect, FsmEvent::TcpConnectionConfirmed) => {
+            FsmEvent::TcpConnectionConfirmed => {
                 self.stop_connect_retry_timer();
                 self.start_hold_timer(self.config.initial_hold_time);
                 (FsmState::OpenSent, FsmAction::SendOpen)
             }
 
-            (FsmState::Connect, FsmEvent::TcpConnectionFails) => {
+            FsmEvent::TcpConnectionFails => {
                 self.connect_retry_counter += 1;
                 self.start_connect_retry_timer();
                 (FsmState::Active, FsmAction::ListenTcp)
             }
 
-            (FsmState::Connect, FsmEvent::BgpHeaderErr { subcode, data }) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
-                (
-                    FsmState::Idle,
-                    FsmAction::SendNotification {
-                        error_code: ErrorCode::MessageHeader,
-                        subcode,
-                        data,
-                    },
-                )
+            FsmEvent::BgpHeaderErr { subcode, data } => {
+                self.fail(ErrorCode::MessageHeader, subcode, data)
             }
 
-            (FsmState::Connect, FsmEvent::BgpOpenMsgErr { subcode, data }) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
-                (
-                    FsmState::Idle,
-                    FsmAction::SendNotification {
-                        error_code: ErrorCode::OpenMessage,
-                        subcode,
-                        data,
-                    },
-                )
+            FsmEvent::BgpOpenMsgErr { subcode, data } => {
+                self.fail(ErrorCode::OpenMessage, subcode, data)
             }
 
-            (FsmState::Connect, FsmEvent::NotifMsgVerErr) => {
+            FsmEvent::NotifMsgVerErr => {
                 self.stop_all_timers();
                 (FsmState::Idle, FsmAction::ReleaseResources)
             }
 
             // Other events in Connect -> go to Idle with FSM error
-            (FsmState::Connect, event) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
+            event => {
                 warn!("Unexpected event {} in Connect state", event);
-                (FsmState::Idle, FsmAction::ReleaseResources)
+                self.drop_connection()
             }
+        }
+    }
 
-            // === Active State ===
-            (FsmState::Active, FsmEvent::ManualStop) => {
+    /// Events in the Active state (RFC 4271 Section 8.2.2)
+    fn in_active(&mut self, event: FsmEvent) -> (FsmState, FsmAction) {
+        match event {
+            FsmEvent::ManualStop => {
                 self.stop_all_timers();
                 self.connect_retry_counter = 0;
                 (FsmState::Idle, FsmAction::ReleaseResources)
             }
 
-            (FsmState::Active, FsmEvent::ConnectRetryTimerExpires) => {
+            FsmEvent::ConnectRetryTimerExpires => {
                 self.connect_retry_counter += 1;
                 self.start_connect_retry_timer();
                 (FsmState::Connect, FsmAction::InitiateTcp)
             }
 
-            (FsmState::Active, FsmEvent::TcpConnectionConfirmed) => {
+            FsmEvent::TcpConnectionConfirmed => {
                 self.stop_connect_retry_timer();
                 self.start_hold_timer(self.config.initial_hold_time);
                 (FsmState::OpenSent, FsmAction::SendOpen)
             }
 
-            (FsmState::Active, FsmEvent::TcpConnectionFails) => {
+            FsmEvent::TcpConnectionFails => {
                 self.connect_retry_counter += 1;
                 self.start_connect_retry_timer();
                 (FsmState::Idle, FsmAction::ReleaseResources)
             }
 
-            (FsmState::Active, FsmEvent::BgpHeaderErr { subcode, data }) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
-                (
-                    FsmState::Idle,
-                    FsmAction::SendNotification {
-                        error_code: ErrorCode::MessageHeader,
-                        subcode,
-                        data,
-                    },
-                )
+            FsmEvent::BgpHeaderErr { subcode, data } => {
+                self.fail(ErrorCode::MessageHeader, subcode, data)
             }
 
-            (FsmState::Active, FsmEvent::BgpOpenMsgErr { subcode, data }) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
-                (
-                    FsmState::Idle,
-                    FsmAction::SendNotification {
-                        error_code: ErrorCode::OpenMessage,
-                        subcode,
-                        data,
-                    },
-                )
+            FsmEvent::BgpOpenMsgErr { subcode, data } => {
+                self.fail(ErrorCode::OpenMessage, subcode, data)
             }
 
             // Other events in Active -> go to Idle
-            (FsmState::Active, event) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
+            event => {
                 warn!("Unexpected event {} in Active state", event);
-                (FsmState::Idle, FsmAction::ReleaseResources)
+                self.drop_connection()
             }
+        }
+    }
 
-            // === OpenSent State ===
-            (FsmState::OpenSent, FsmEvent::ManualStop) => {
-                self.stop_all_timers();
-                self.connect_retry_counter = 0;
-                (
-                    FsmState::Idle,
-                    FsmAction::SendNotification {
-                        error_code: ErrorCode::Cease,
-                        subcode: 2, // Administrative Shutdown
-                        data: vec![],
-                    },
-                )
-            }
+    /// Events in the OpenSent state (RFC 4271 Section 8.2.2)
+    fn in_open_sent(&mut self, event: FsmEvent) -> (FsmState, FsmAction) {
+        match event {
+            FsmEvent::ManualStop => self.shut_down(CEASE_ADMINISTRATIVE_SHUTDOWN, Vec::new()),
 
-            (FsmState::OpenSent, FsmEvent::HoldTimerExpires) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
-                (
-                    FsmState::Idle,
-                    FsmAction::SendNotification {
-                        error_code: ErrorCode::HoldTimerExpired,
-                        subcode: 0,
-                        data: vec![],
-                    },
-                )
-            }
+            FsmEvent::HoldTimerExpires => self.fail(ErrorCode::HoldTimerExpired, 0, Vec::new()),
 
-            (FsmState::OpenSent, FsmEvent::TcpConnectionFails) => {
+            FsmEvent::TcpConnectionFails => {
                 self.stop_hold_timer();
                 self.start_connect_retry_timer();
                 (FsmState::Active, FsmAction::ListenTcp)
             }
 
-            (FsmState::OpenSent, FsmEvent::BgpOpen(peer_open)) => {
+            FsmEvent::BgpOpen(peer_open) => {
                 self.stop_connect_retry_timer();
 
                 // Negotiate hold time
@@ -933,266 +938,139 @@ impl Fsm {
                 (FsmState::OpenConfirm, FsmAction::SendKeepalive)
             }
 
-            (FsmState::OpenSent, FsmEvent::BgpHeaderErr { subcode, data }) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
-                (
-                    FsmState::Idle,
-                    FsmAction::SendNotification {
-                        error_code: ErrorCode::MessageHeader,
-                        subcode,
-                        data,
-                    },
-                )
+            FsmEvent::BgpHeaderErr { subcode, data } => {
+                self.fail(ErrorCode::MessageHeader, subcode, data)
             }
 
-            (FsmState::OpenSent, FsmEvent::BgpOpenMsgErr { subcode, data }) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
-                (
-                    FsmState::Idle,
-                    FsmAction::SendNotification {
-                        error_code: ErrorCode::OpenMessage,
-                        subcode,
-                        data,
-                    },
-                )
+            FsmEvent::BgpOpenMsgErr { subcode, data } => {
+                self.fail(ErrorCode::OpenMessage, subcode, data)
             }
 
-            (FsmState::OpenSent, FsmEvent::NotifMsgVerErr) => {
+            FsmEvent::NotifMsgVerErr => {
                 self.stop_all_timers();
                 (FsmState::Idle, FsmAction::ReleaseResources)
             }
 
-            (FsmState::OpenSent, FsmEvent::NotifMsg(notification)) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
-                (FsmState::Idle, FsmAction::PeerNotification(notification))
-            }
+            FsmEvent::NotifMsg(notification) => self.closed_by_peer(notification),
 
             // Other events in OpenSent -> FSM error
-            (FsmState::OpenSent, event) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
+            event => {
                 warn!("Unexpected event {} in OpenSent state", event);
-                (
-                    FsmState::Idle,
-                    FsmAction::SendNotification {
-                        error_code: ErrorCode::FiniteStateMachine,
-                        subcode: 1, // Unexpected in OpenSent
-                        data: vec![],
-                    },
+                self.fail(
+                    ErrorCode::FiniteStateMachine,
+                    FSM_UNEXPECTED_IN_OPEN_SENT,
+                    Vec::new(),
                 )
             }
+        }
+    }
 
-            // === OpenConfirm State ===
-            (FsmState::OpenConfirm, FsmEvent::ManualStop) => {
-                self.stop_all_timers();
-                self.connect_retry_counter = 0;
-                (
-                    FsmState::Idle,
-                    FsmAction::SendNotification {
-                        error_code: ErrorCode::Cease,
-                        subcode: 2, // Administrative Shutdown
-                        data: vec![],
-                    },
-                )
-            }
+    /// Events in the OpenConfirm state (RFC 4271 Section 8.2.2)
+    fn in_open_confirm(&mut self, event: FsmEvent) -> (FsmState, FsmAction) {
+        match event {
+            FsmEvent::ManualStop => self.shut_down(CEASE_ADMINISTRATIVE_SHUTDOWN, Vec::new()),
 
-            (FsmState::OpenConfirm, FsmEvent::HoldTimerExpires) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
-                (
-                    FsmState::Idle,
-                    FsmAction::SendNotification {
-                        error_code: ErrorCode::HoldTimerExpired,
-                        subcode: 0,
-                        data: vec![],
-                    },
-                )
-            }
+            FsmEvent::HoldTimerExpires => self.fail(ErrorCode::HoldTimerExpired, 0, Vec::new()),
 
-            (FsmState::OpenConfirm, FsmEvent::KeepaliveTimerExpires) => {
+            FsmEvent::KeepaliveTimerExpires => {
                 self.restart_keepalive_timer();
                 (FsmState::OpenConfirm, FsmAction::SendKeepalive)
             }
 
-            (FsmState::OpenConfirm, FsmEvent::TcpConnectionFails) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
-                (FsmState::Idle, FsmAction::ReleaseResources)
-            }
+            FsmEvent::TcpConnectionFails => self.drop_connection(),
 
-            (FsmState::OpenConfirm, FsmEvent::KeepAliveMsg) => {
+            FsmEvent::KeepAliveMsg => {
                 self.restart_hold_timer();
                 // From here on a new session is a reconnect, not a restart
                 self.restarted = false;
                 (FsmState::Established, FsmAction::SessionEstablished)
             }
 
-            (FsmState::OpenConfirm, FsmEvent::NotifMsgVerErr) => {
+            FsmEvent::NotifMsgVerErr => {
                 self.stop_all_timers();
                 (FsmState::Idle, FsmAction::ReleaseResources)
             }
 
-            (FsmState::OpenConfirm, FsmEvent::NotifMsg(notification)) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
-                (FsmState::Idle, FsmAction::PeerNotification(notification))
+            FsmEvent::NotifMsg(notification) => self.closed_by_peer(notification),
+
+            FsmEvent::BgpHeaderErr { subcode, data } => {
+                self.fail(ErrorCode::MessageHeader, subcode, data)
             }
 
-            (FsmState::OpenConfirm, FsmEvent::BgpHeaderErr { subcode, data }) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
-                (
-                    FsmState::Idle,
-                    FsmAction::SendNotification {
-                        error_code: ErrorCode::MessageHeader,
-                        subcode,
-                        data,
-                    },
-                )
-            }
-
-            (FsmState::OpenConfirm, FsmEvent::BgpOpenMsgErr { subcode, data }) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
-                (
-                    FsmState::Idle,
-                    FsmAction::SendNotification {
-                        error_code: ErrorCode::OpenMessage,
-                        subcode,
-                        data,
-                    },
-                )
+            FsmEvent::BgpOpenMsgErr { subcode, data } => {
+                self.fail(ErrorCode::OpenMessage, subcode, data)
             }
 
             // Other events in OpenConfirm -> FSM error
-            (FsmState::OpenConfirm, event) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
+            event => {
                 warn!("Unexpected event {} in OpenConfirm state", event);
-                (
-                    FsmState::Idle,
-                    FsmAction::SendNotification {
-                        error_code: ErrorCode::FiniteStateMachine,
-                        subcode: 2, // Unexpected in OpenConfirm
-                        data: vec![],
-                    },
+                self.fail(
+                    ErrorCode::FiniteStateMachine,
+                    FSM_UNEXPECTED_IN_OPEN_CONFIRM,
+                    Vec::new(),
                 )
             }
+        }
+    }
 
-            // === Established State ===
-            (FsmState::Established, FsmEvent::ManualStop) => {
-                self.stop_all_timers();
-                self.connect_retry_counter = 0;
+    /// Events in the Established state (RFC 4271 Section 8.2.2)
+    fn in_established(&mut self, event: FsmEvent) -> (FsmState, FsmAction) {
+        match event {
+            FsmEvent::ManualStop => {
                 // Where NOTIFICATIONs are graceful, an administrative
                 // shutdown has to say it is final: a Hard Reset carrying
                 // the Cease it stands for (RFC 8538 Sections 3.1, 5.1)
-                let (subcode, data) = if self.notification_graceful() {
-                    (CEASE_HARD_RESET, vec![6, 2])
+                if self.notification_graceful() {
+                    let cease = vec![ErrorCode::Cease.code(), CEASE_ADMINISTRATIVE_SHUTDOWN];
+                    self.shut_down(CEASE_HARD_RESET, cease)
                 } else {
-                    (2, vec![]) // Administrative Shutdown
-                };
-                (
-                    FsmState::Idle,
-                    FsmAction::SendNotification {
-                        error_code: ErrorCode::Cease,
-                        subcode,
-                        data,
-                    },
-                )
+                    self.shut_down(CEASE_ADMINISTRATIVE_SHUTDOWN, Vec::new())
+                }
             }
 
-            (FsmState::Established, FsmEvent::RouteRefreshMsg { afi, safi }) => (
+            FsmEvent::RouteRefreshMsg { afi, safi } => (
                 FsmState::Established,
                 FsmAction::ResendLocalRoutes { afi, safi },
             ),
 
-            (FsmState::Established, FsmEvent::HoldTimerExpires) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
-                (
-                    FsmState::Idle,
-                    FsmAction::SendNotification {
-                        error_code: ErrorCode::HoldTimerExpired,
-                        subcode: 0,
-                        data: vec![],
-                    },
-                )
-            }
+            FsmEvent::HoldTimerExpires => self.fail(ErrorCode::HoldTimerExpired, 0, Vec::new()),
 
-            (FsmState::Established, FsmEvent::KeepaliveTimerExpires) => {
+            FsmEvent::KeepaliveTimerExpires => {
                 self.restart_keepalive_timer();
                 (FsmState::Established, FsmAction::SendKeepalive)
             }
 
-            (FsmState::Established, FsmEvent::TcpConnectionFails) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
-                (FsmState::Idle, FsmAction::ReleaseResources)
-            }
+            FsmEvent::TcpConnectionFails => self.drop_connection(),
 
-            (FsmState::Established, FsmEvent::KeepAliveMsg) => {
+            FsmEvent::KeepAliveMsg => {
                 self.restart_hold_timer();
                 (FsmState::Established, FsmAction::None)
             }
 
-            (FsmState::Established, FsmEvent::UpdateMsg(update)) => {
+            FsmEvent::UpdateMsg(update) => {
                 self.restart_hold_timer();
                 (FsmState::Established, FsmAction::ProcessUpdate(update))
             }
 
-            (FsmState::Established, FsmEvent::UpdateMsgErr { subcode, data }) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
-                (
-                    FsmState::Idle,
-                    FsmAction::SendNotification {
-                        error_code: ErrorCode::UpdateMessage,
-                        subcode,
-                        data,
-                    },
-                )
+            FsmEvent::UpdateMsgErr { subcode, data } => {
+                self.fail(ErrorCode::UpdateMessage, subcode, data)
             }
 
-            (FsmState::Established, FsmEvent::NotifMsg(notification)) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
-                (FsmState::Idle, FsmAction::PeerNotification(notification))
-            }
+            FsmEvent::NotifMsg(notification) => self.closed_by_peer(notification),
 
-            (FsmState::Established, FsmEvent::NotifMsgVerErr) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
-                (FsmState::Idle, FsmAction::ReleaseResources)
-            }
+            FsmEvent::NotifMsgVerErr => self.drop_connection(),
 
-            (FsmState::Established, FsmEvent::BgpHeaderErr { subcode, data }) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
-                (
-                    FsmState::Idle,
-                    FsmAction::SendNotification {
-                        error_code: ErrorCode::MessageHeader,
-                        subcode,
-                        data,
-                    },
-                )
+            FsmEvent::BgpHeaderErr { subcode, data } => {
+                self.fail(ErrorCode::MessageHeader, subcode, data)
             }
 
             // Other events in Established -> FSM error
-            (FsmState::Established, event) => {
-                self.stop_all_timers();
-                self.connect_retry_counter += 1;
+            event => {
                 warn!("Unexpected event {} in Established state", event);
-                (
-                    FsmState::Idle,
-                    FsmAction::SendNotification {
-                        error_code: ErrorCode::FiniteStateMachine,
-                        subcode: 3, // Unexpected in Established
-                        data: vec![],
-                    },
+                self.fail(
+                    ErrorCode::FiniteStateMachine,
+                    FSM_UNEXPECTED_IN_ESTABLISHED,
+                    Vec::new(),
                 )
             }
         }
@@ -1202,303 +1080,208 @@ impl Fsm {
 
     /// Wait for the next event (timer expiry or message)
     pub async fn wait_for_event(&mut self) -> Result<FsmEvent, FsmError> {
-        use tokio::time::sleep_until;
-
         loop {
             tokio::select! {
                 biased;
 
-                // Connect retry timer
-                _ = async {
-                    if let Some(deadline) = self.connect_retry_timer.deadline {
-                        sleep_until(deadline).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
+                _ = at(self.connect_retry_timer.deadline) => {
                     self.connect_retry_timer.stop();
                     return Ok(FsmEvent::ConnectRetryTimerExpires);
                 }
-
-                // Hold timer
-                _ = async {
-                    if let Some(deadline) = self.hold_timer.deadline {
-                        sleep_until(deadline).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
+                _ = at(self.hold_timer.deadline) => {
                     self.hold_timer.stop();
                     return Ok(FsmEvent::HoldTimerExpires);
                 }
-
-                // Keepalive timer
-                _ = async {
-                    if let Some(deadline) = self.keepalive_timer.deadline {
-                        sleep_until(deadline).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
+                _ = at(self.keepalive_timer.deadline) => {
                     self.keepalive_timer.stop();
                     return Ok(FsmEvent::KeepaliveTimerExpires);
                 }
-
                 // The caller's own timer
-                _ = async {
-                    if let Some(deadline) = self.wakeup {
-                        sleep_until(deadline).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
+                _ = at(self.wakeup) => {
                     self.wakeup = None;
                     return Ok(FsmEvent::Wakeup);
                 }
 
-                // Incoming TCP connection
-                result = async {
-                    if let Some(ref listener) = self.listener {
-                        listener.accept().await
-                    } else {
-                        std::future::pending::<std::io::Result<(TcpStream, std::net::SocketAddr)>>().await
-                    }
-                } => {
-                    match result {
-                        Ok((stream, peer_addr)) if self.session.is_some() => {
-                            // A peer that does Graceful Restart and opens a
-                            // new connection has restarted without the old
-                            // one being torn down: the old one is dead, and
-                            // the new one is used (RFC 4724 Section 4.2)
-                            // Only from the same address, and only if the
-                            // peer listed at least one family (Section 5).
-                            let peer_does_gr = self.state == FsmState::Established
-                                && self.config.graceful_restart_time.is_some()
-                                && self.peer_ip == Some(peer_addr.ip())
-                                && self.peer_open.as_ref().is_some_and(|open| {
-                                    open.capabilities()
-                                        .graceful_restart
-                                        .is_some_and(|gr| !gr.families.is_empty())
-                                });
-                            if peer_does_gr {
-                                info!(
-                                    "New connection from {} replaces the established one",
-                                    peer_addr
-                                );
-                                self.pending_stream = Some(stream);
-                                return Ok(FsmEvent::TcpConnectionFails);
-                            }
-                            info!("Refusing a second connection from {}", peer_addr);
-                            drop(stream);
-                        }
-                        Ok((stream, peer_addr)) => {
-                            info!("Accepted connection from {}", peer_addr);
-                            self.peer_ip = Some(peer_addr.ip());
-                            let session = Session::new(
-                                stream,
-                                self.config.my_as,
-                                self.config.bgp_id,
-                                self.config.hold_time,
-                            );
-                            self.session = Some(session);
-                            return Ok(FsmEvent::TcpConnectionConfirmed);
-                        }
-                        Err(e) => {
-                            // A failed accept says nothing about a session
-                            // that is running. Back off so a persistent
-                            // error (out of descriptors) does not spin.
-                            warn!("Accept failed: {}", e);
-                            tokio::time::sleep(Duration::from_millis(200)).await;
+                accepted = accept(self.listener.as_ref()) => match accepted {
+                    Ok((stream, peer_addr)) => {
+                        if let Some(event) = self.connection_accepted(stream, peer_addr) {
+                            return Ok(event);
                         }
                     }
-                }
+                    Err(e) => {
+                        // A failed accept says nothing about a session
+                        // that is running. Back off so a persistent
+                        // error (out of descriptors) does not spin.
+                        warn!("Accept failed: {}", e);
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                },
 
-                // Command from pipe
-                result = async {
-                    if let Some(ref mut rx) = self.command_rx {
-                        rx.recv().await
-                    } else {
-                        std::future::pending::<Option<PipeCommand>>().await
-                    }
-                } => {
-                    if let Some(cmd) = result {
-                        return Ok(FsmEvent::CommandReceived(cmd));
-                    }
+                command = next_command(self.command_rx.as_mut()) => match command {
+                    Some(command) => return Ok(FsmEvent::CommandReceived(command)),
                     // Channel closed: stop polling it, or this arm would
                     // complete immediately forever
-                    self.command_rx = None;
-                }
+                    None => self.command_rx = None,
+                },
 
-                // BGP message from session
-                result = async {
-                    if let Some(ref mut session) = self.session {
-                        session.read_message().await
-                    } else {
-                        std::future::pending::<Result<Message, SessionError>>().await
-                    }
-                } => {
-                    match result {
-                        Ok(Message::Open(open)) => {
-                            // Validate OPEN message per RFC 4271 Section 6.2
-                            if let Err(e) = open.validate(self.config.bgp_id) {
-                                warn!("OPEN validation failed: {}", e.description);
-                                return Ok(FsmEvent::BgpOpenMsgErr {
-                                    subcode: e.subcode,
-                                    data: e.data,
-                                });
-                            }
-                            // Bad Peer AS (RFC 4271 Section 6.2)
-                            if let Some(expected) = self.config.peer_as {
-                                if open.asn() != expected {
-                                    warn!(
-                                        "Peer AS {} does not match configured {}",
-                                        open.asn(),
-                                        expected
-                                    );
-                                    return Ok(FsmEvent::BgpOpenMsgErr {
-                                        subcode: 2,
-                                        data: vec![],
-                                    });
-                                }
-                            }
-                            return Ok(FsmEvent::BgpOpen(open));
-                        }
-                        Ok(Message::Keepalive) => {
-                            return Ok(FsmEvent::KeepAliveMsg);
-                        }
-                        Ok(Message::Update(update)) => {
-                            // Validate UPDATE message per RFC 4271 Section 6.3
-                            // Errors that cost the session are found here;
-                            // the milder ones are the caller's to act on
-                            // when it processes the UPDATE
-                            if let Some(ctx) = self.attr_context() {
-                                if let AttrCheck::Reset { subcode, data, reason } =
-                                    check_attributes(&update.path_attributes, &ctx)
-                                {
-                                    warn!("UPDATE validation failed: {}", reason);
-                                    return Ok(FsmEvent::UpdateMsgErr { subcode, data });
-                                }
-                            }
-                            return Ok(FsmEvent::UpdateMsg(update));
-                        }
-                        Ok(Message::RouteRefresh { afi, safi }) => {
-                            return Ok(FsmEvent::RouteRefreshMsg { afi, safi });
-                        }
-                        Ok(Message::Notification(n)) => {
-                            // Check if it's a version error
-                            if n.error_code == ErrorCode::OpenMessage && n.error_subcode == 1 {
-                                return Ok(FsmEvent::NotifMsgVerErr);
-                            }
-                            return Ok(FsmEvent::NotifMsg(n));
-                        }
-                        Err(SessionError::NotSynchronized) => {
-                            warn!("Bad marker in message header");
-                            return Ok(FsmEvent::BgpHeaderErr {
-                                subcode: 1, // Connection Not Synchronized
-                                data: vec![],
-                            });
-                        }
-                        Err(SessionError::BadLength(length)) => {
-                            warn!("Bad message length {}", length);
-                            return Ok(FsmEvent::BgpHeaderErr {
-                                subcode: 2, // Bad Message Length
-                                data: length.to_be_bytes().to_vec(),
-                            });
-                        }
-                        Err(SessionError::BadType(type_code)) => {
-                            warn!("Bad message type {}", type_code);
-                            return Ok(FsmEvent::BgpHeaderErr {
-                                subcode: 3, // Bad Message Type
-                                data: vec![type_code],
-                            });
-                        }
-                        Err(SessionError::BadOpen { subcode, data, reason }) => {
-                            warn!("Malformed OPEN: {}", reason);
-                            return Ok(FsmEvent::BgpOpenMsgErr { subcode, data });
-                        }
-                        Err(SessionError::BadUpdate { subcode, reason }) => {
-                            warn!("Malformed UPDATE: {}", reason);
-                            return Ok(FsmEvent::UpdateMsgErr {
-                                subcode,
-                                data: vec![],
-                            });
-                        }
-                        Err(e) => {
-                            info!("Connection lost: {}", e);
-                            return Ok(FsmEvent::TcpConnectionFails);
-                        }
+                message = next_message(self.session.as_mut()) => {
+                    return Ok(self.message_event(message));
+                }
+            }
+        }
+    }
+
+    /// A connection arrived on the listener. Returns the event it amounts
+    /// to, or `None` if it was refused.
+    fn connection_accepted(
+        &mut self,
+        stream: TcpStream,
+        peer_addr: SocketAddr,
+    ) -> Option<FsmEvent> {
+        if self.session.is_some() {
+            // A peer that does Graceful Restart and opens a
+            // new connection has restarted without the old
+            // one being torn down: the old one is dead, and
+            // the new one is used (RFC 4724 Section 4.2)
+            // Only from the same address, and only if the
+            // peer listed at least one family (Section 5).
+            let peer_does_gr = self.state == FsmState::Established
+                && self.config.graceful_restart_time.is_some()
+                && self.peer_ip == Some(peer_addr.ip())
+                && self.peer_open.as_ref().is_some_and(|open| {
+                    open.capabilities()
+                        .graceful_restart
+                        .is_some_and(|gr| !gr.families.is_empty())
+                });
+            if peer_does_gr {
+                info!(
+                    "New connection from {} replaces the established one",
+                    peer_addr
+                );
+                self.pending_stream = Some(stream);
+                return Some(FsmEvent::TcpConnectionFails);
+            }
+            info!("Refusing a second connection from {}", peer_addr);
+            return None;
+        }
+
+        info!("Accepted connection from {}", peer_addr);
+        self.peer_ip = Some(peer_addr.ip());
+        self.session = Some(self.new_session(stream));
+        Some(FsmEvent::TcpConnectionConfirmed)
+    }
+
+    /// The event that a message read from the session, or the failure to
+    /// read one, amounts to
+    fn message_event(&self, message: Result<Message, SessionError>) -> FsmEvent {
+        match message {
+            Ok(Message::Open(open)) => {
+                // Validate OPEN message per RFC 4271 Section 6.2
+                if let Err(e) = open.validate(self.config.bgp_id) {
+                    warn!("OPEN validation failed: {}", e.description);
+                    return FsmEvent::BgpOpenMsgErr {
+                        subcode: e.subcode,
+                        data: e.data,
+                    };
+                }
+                // Bad Peer AS (RFC 4271 Section 6.2)
+                if let Some(expected) = self.config.peer_as {
+                    if open.asn() != expected {
+                        warn!(
+                            "Peer AS {} does not match configured {}",
+                            open.asn(),
+                            expected
+                        );
+                        return FsmEvent::BgpOpenMsgErr {
+                            subcode: 2,
+                            data: vec![],
+                        };
                     }
                 }
+                FsmEvent::BgpOpen(open)
+            }
+            Ok(Message::Keepalive) => FsmEvent::KeepAliveMsg,
+            Ok(Message::Update(update)) => {
+                // Validate UPDATE message per RFC 4271 Section 6.3
+                // Errors that cost the session are found here;
+                // the milder ones are the caller's to act on
+                // when it processes the UPDATE
+                if let Some(ctx) = self.attr_context() {
+                    if let AttrCheck::Reset {
+                        subcode,
+                        data,
+                        reason,
+                    } = check_attributes(&update.path_attributes, &ctx)
+                    {
+                        warn!("UPDATE validation failed: {}", reason);
+                        return FsmEvent::UpdateMsgErr { subcode, data };
+                    }
+                }
+                FsmEvent::UpdateMsg(update)
+            }
+            Ok(Message::RouteRefresh { afi, safi }) => FsmEvent::RouteRefreshMsg { afi, safi },
+            Ok(Message::Notification(n)) => {
+                // Check if it's a version error
+                if n.error_code == ErrorCode::OpenMessage && n.error_subcode == 1 {
+                    return FsmEvent::NotifMsgVerErr;
+                }
+                FsmEvent::NotifMsg(n)
+            }
+            Err(SessionError::NotSynchronized) => {
+                warn!("Bad marker in message header");
+                FsmEvent::BgpHeaderErr {
+                    subcode: 1, // Connection Not Synchronized
+                    data: vec![],
+                }
+            }
+            Err(SessionError::BadLength(length)) => {
+                warn!("Bad message length {}", length);
+                FsmEvent::BgpHeaderErr {
+                    subcode: 2, // Bad Message Length
+                    data: length.to_be_bytes().to_vec(),
+                }
+            }
+            Err(SessionError::BadType(type_code)) => {
+                warn!("Bad message type {}", type_code);
+                FsmEvent::BgpHeaderErr {
+                    subcode: 3, // Bad Message Type
+                    data: vec![type_code],
+                }
+            }
+            Err(SessionError::BadOpen {
+                subcode,
+                data,
+                reason,
+            }) => {
+                warn!("Malformed OPEN: {}", reason);
+                FsmEvent::BgpOpenMsgErr { subcode, data }
+            }
+            Err(SessionError::BadUpdate { subcode, reason }) => {
+                warn!("Malformed UPDATE: {}", reason);
+                FsmEvent::UpdateMsgErr {
+                    subcode,
+                    data: vec![],
+                }
+            }
+            Err(e) => {
+                info!("Connection lost: {}", e);
+                FsmEvent::TcpConnectionFails
             }
         }
     }
 
     /// Execute an action returned by handle_event
     /// Returns an optional follow-up event that should be processed
-    pub async fn execute_action(&mut self, action: FsmAction) -> Result<Option<FsmEvent>, FsmError> {
+    pub async fn execute_action(
+        &mut self,
+        action: FsmAction,
+    ) -> Result<Option<FsmEvent>, FsmError> {
         match action {
             FsmAction::None => Ok(None),
 
-            FsmAction::InitiateTcp => {
-                if let Some(ref addr) = self.config.peer_addr {
-                    info!("Initiating TCP connection to {}", addr);
-                    match TcpStream::connect(addr).await {
-                        Ok(stream) => {
-                            let session = Session::new(
-                                stream,
-                                self.config.my_as,
-                                self.config.bgp_id,
-                                self.config.hold_time,
-                            );
-                            self.session = Some(session);
-                            // Return follow-up event
-                            return Ok(Some(FsmEvent::TcpConnectionConfirmed));
-                        }
-                        Err(e) => {
-                            warn!("TCP connect failed: {}", e);
-                            return Ok(Some(FsmEvent::TcpConnectionFails));
-                        }
-                    }
-                }
-                Ok(None)
-            }
+            FsmAction::InitiateTcp => Ok(self.connect().await),
 
-            FsmAction::ListenTcp => {
-                // Every path here follows a failed or absent connection
-                self.session = None;
-
-                // The peer may already have opened the next connection
-                if let Some(stream) = self.pending_stream.take() {
-                    self.session = Some(Session::new(
-                        stream,
-                        self.config.my_as,
-                        self.config.bgp_id,
-                        self.config.hold_time,
-                    ));
-                    return Ok(Some(FsmEvent::TcpConnectionConfirmed));
-                }
-
-                // The listener is kept across sessions: connections made
-                // while no session is running wait in its backlog
-                if self.listener.is_some() {
-                    return Ok(None);
-                }
-                if let Some(ref addr) = self.config.listen_addr {
-                    info!("Starting TCP listener on {}", addr);
-                    match TcpListener::bind(addr).await {
-                        Ok(listener) => {
-                            self.listener = Some(listener);
-                            Ok(None)
-                        }
-                        Err(e) => {
-                            warn!("TCP listen failed: {}", e);
-                            Err(FsmError::Io(e))
-                        }
-                    }
-                } else {
-                    Ok(None)
-                }
-            }
+            FsmAction::ListenTcp => self.listen().await,
 
             FsmAction::SendOpen => {
                 if let Some(ref mut session) = self.session {
@@ -1526,10 +1309,7 @@ impl Fsm {
                 data,
             } => {
                 if let Some(ref mut session) = self.session {
-                    info!(
-                        "Sending NOTIFICATION {:?} subcode {}",
-                        error_code, subcode
-                    );
+                    info!("Sending NOTIFICATION {:?} subcode {}", error_code, subcode);
                     // The session is over whether or not this gets out
                     let sent = session.send_notification(error_code, subcode, data).await;
                     self.release_resources();
@@ -1540,12 +1320,8 @@ impl Fsm {
                 Ok(None)
             }
 
-            FsmAction::ProcessUpdate(update) => {
-                // The update is returned to the caller for processing
-                // This action is a no-op here; the caller handles it
-                let _ = update;
-                Ok(None)
-            }
+            // Returned to the caller, which acts on it
+            FsmAction::ProcessUpdate(_) | FsmAction::Wakeup => Ok(None),
 
             FsmAction::SessionEstablished => {
                 info!("Session ESTABLISHED");
@@ -1578,55 +1354,124 @@ impl Fsm {
             }
 
             FsmAction::ResendLocalRoutes { afi, safi } => {
-                let (Some(session), Some(peer)) = (self.session.as_mut(), self.peer_open.as_ref())
-                else {
-                    return Ok(None);
-                };
-                // A request for a family we did not advertise is ignored
-                // (RFC 2918 Section 4)
-                let family = [Afi::Ipv4, Afi::Ipv6]
-                    .into_iter()
-                    .find(|a| (*a as u16, Safi::FlowSpec as u8) == (afi, safi));
-                let Some(family) = family else {
-                    info!("Ignoring ROUTE-REFRESH for AFI {} SAFI {}", afi, safi);
-                    return Ok(None);
-                };
-
-                info!("Peer asked for {:?} FlowSpec routes again", family);
-                let peer = PeerInfo::new(&self.config, peer);
-                for (nlri, actions) in &self.local_routes {
-                    if nlri.afi == family {
-                        send_flowspec(session, &peer, Some((nlri, actions.as_slice())), None).await?;
-                    }
-                }
+                self.resend_local_routes(afi, safi).await?;
                 Ok(None)
             }
 
             FsmAction::RequestRefresh => {
-                let (Some(session), Some(peer)) = (self.session.as_mut(), self.peer_open.as_ref())
-                else {
-                    return Ok(None);
-                };
-                let capabilities = peer.capabilities();
-                // Only a peer that advertised the capability may be asked
-                if !capabilities.route_refresh {
-                    warn!("Peer does not support ROUTE-REFRESH");
-                    return Ok(None);
-                }
-                for afi in [Afi::Ipv4, Afi::Ipv6] {
-                    if capabilities.supports(afi, Safi::FlowSpec) {
-                        info!("Asking the peer for its {:?} FlowSpec routes again", afi);
-                        session
-                            .send_route_refresh(afi as u16, Safi::FlowSpec as u8)
-                            .await?;
-                    }
-                }
+                self.request_refresh().await?;
                 Ok(None)
             }
-
-            // Returned to the caller, like ProcessUpdate
-            FsmAction::Wakeup => Ok(None),
         }
+    }
+
+    /// A session on a connection that has just been made
+    fn new_session(&self, stream: TcpStream) -> Session {
+        Session::new(
+            stream,
+            self.config.my_as,
+            self.config.bgp_id,
+            self.config.hold_time,
+        )
+    }
+
+    /// Connect to the configured peer. Returns the event that reports how
+    /// it went, if there is a peer to connect to.
+    async fn connect(&mut self) -> Option<FsmEvent> {
+        let Some(addr) = &self.config.peer_addr else {
+            return None;
+        };
+        info!("Initiating TCP connection to {}", addr);
+        match TcpStream::connect(addr).await {
+            Ok(stream) => {
+                self.session = Some(self.new_session(stream));
+                Some(FsmEvent::TcpConnectionConfirmed)
+            }
+            Err(e) => {
+                warn!("TCP connect failed: {}", e);
+                Some(FsmEvent::TcpConnectionFails)
+            }
+        }
+    }
+
+    /// Be ready for the peer to connect: take a connection it has already
+    /// made, or make sure the listener is up
+    async fn listen(&mut self) -> Result<Option<FsmEvent>, FsmError> {
+        // Every path here follows a failed or absent connection
+        self.session = None;
+
+        // The peer may already have opened the next connection
+        if let Some(stream) = self.pending_stream.take() {
+            self.session = Some(self.new_session(stream));
+            return Ok(Some(FsmEvent::TcpConnectionConfirmed));
+        }
+
+        // The listener is kept across sessions: connections made while no
+        // session is running wait in its backlog
+        if self.listener.is_some() {
+            return Ok(None);
+        }
+        let Some(addr) = &self.config.listen_addr else {
+            return Ok(None);
+        };
+        info!("Starting TCP listener on {}", addr);
+        match TcpListener::bind(addr).await {
+            Ok(listener) => {
+                self.listener = Some(listener);
+                Ok(None)
+            }
+            Err(e) => {
+                warn!("TCP listen failed: {}", e);
+                Err(FsmError::Io(e))
+            }
+        }
+    }
+
+    /// Answer a ROUTE-REFRESH: send the local routes of the family again
+    async fn resend_local_routes(&mut self, afi: u16, safi: u8) -> Result<(), FsmError> {
+        let (Some(session), Some(peer)) = (self.session.as_mut(), self.peer_open.as_ref()) else {
+            return Ok(());
+        };
+        // A request for a family we did not advertise is ignored
+        // (RFC 2918 Section 4)
+        let family = [Afi::Ipv4, Afi::Ipv6]
+            .into_iter()
+            .find(|a| (*a as u16, Safi::FlowSpec as u8) == (afi, safi));
+        let Some(family) = family else {
+            info!("Ignoring ROUTE-REFRESH for AFI {} SAFI {}", afi, safi);
+            return Ok(());
+        };
+
+        info!("Peer asked for {:?} FlowSpec routes again", family);
+        let peer = PeerInfo::new(&self.config, peer);
+        for (nlri, actions) in &self.local_routes {
+            if nlri.afi == family {
+                send_flowspec(session, &peer, Some((nlri, actions.as_slice())), None).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ask the peer to send its FlowSpec routes again (ROUTE-REFRESH)
+    async fn request_refresh(&mut self) -> Result<(), FsmError> {
+        let (Some(session), Some(peer)) = (self.session.as_mut(), self.peer_open.as_ref()) else {
+            return Ok(());
+        };
+        let capabilities = peer.capabilities();
+        // Only a peer that advertised the capability may be asked
+        if !capabilities.route_refresh {
+            warn!("Peer does not support ROUTE-REFRESH");
+            return Ok(());
+        }
+        for afi in [Afi::Ipv4, Afi::Ipv6] {
+            if capabilities.supports(afi, Safi::FlowSpec) {
+                info!("Asking the peer for its {:?} FlowSpec routes again", afi);
+                session
+                    .send_route_refresh(afi as u16, Safi::FlowSpec as u8)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     fn release_resources(&mut self) {
@@ -1668,6 +1513,39 @@ impl Fsm {
         }
 
         Ok(FsmAction::None)
+    }
+}
+
+/// Sleep until `deadline`; without one, forever
+async fn at(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The next connection to `listener`; without one, wait forever
+async fn accept(listener: Option<&TcpListener>) -> std::io::Result<(TcpStream, SocketAddr)> {
+    match listener {
+        Some(listener) => listener.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The next command from the pipe, `None` once the pipe is closed; without
+/// a pipe, wait forever
+async fn next_command(rx: Option<&mut mpsc::Receiver<PipeCommand>>) -> Option<PipeCommand> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The next message from the peer; without a session, wait forever
+async fn next_message(session: Option<&mut Session>) -> Result<Message, SessionError> {
+    match session {
+        Some(session) => session.read_message().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -1838,7 +1716,9 @@ mod tests {
         assert_eq!(fsm.local_routes.len(), 2);
 
         // Re-announcing replaces, withdrawing removes
-        fsm.handle_event(cmd("announce flowspec destination-port =80 then rate-limit 1000"));
+        fsm.handle_event(cmd(
+            "announce flowspec destination-port =80 then rate-limit 1000",
+        ));
         assert_eq!(fsm.local_routes.len(), 2);
         fsm.handle_event(cmd("withdraw flowspec destination-port =443"));
         assert_eq!(fsm.local_routes.len(), 1);
@@ -1858,7 +1738,8 @@ mod tests {
         fsm.handle_event(FsmEvent::BgpOpen(Open::new(65002, 90, 0x0A000002)));
         fsm.handle_event(FsmEvent::KeepAliveMsg);
 
-        let cmd = parse_pipe_command("announce flowspec destination-port =80 then discard").unwrap();
+        let cmd =
+            parse_pipe_command("announce flowspec destination-port =80 then discard").unwrap();
         let action = fsm.handle_event(FsmEvent::CommandReceived(cmd));
         assert!(matches!(action, FsmAction::SendUpdate { .. }));
 
@@ -1917,10 +1798,18 @@ mod tests {
     #[test]
     fn test_lost_connection_is_graceful_with_a_gr_peer() {
         assert!(graceful(true, PeerGr::Plain, FsmEvent::TcpConnectionFails));
-        assert!(graceful(true, PeerGr::WithNotifications, FsmEvent::TcpConnectionFails));
+        assert!(graceful(
+            true,
+            PeerGr::WithNotifications,
+            FsmEvent::TcpConnectionFails
+        ));
         // Not if the peer does not do Graceful Restart, or we do not
         assert!(!graceful(true, PeerGr::None, FsmEvent::TcpConnectionFails));
-        assert!(!graceful(false, PeerGr::Plain, FsmEvent::TcpConnectionFails));
+        assert!(!graceful(
+            false,
+            PeerGr::Plain,
+            FsmEvent::TcpConnectionFails
+        ));
     }
 
     #[test]
@@ -1939,7 +1828,11 @@ mod tests {
 
         // RFC 8538: with the N bit on both sides they are graceful...
         assert!(graceful(true, PeerGr::WithNotifications, cease(6)));
-        assert!(graceful(true, PeerGr::WithNotifications, FsmEvent::HoldTimerExpires));
+        assert!(graceful(
+            true,
+            PeerGr::WithNotifications,
+            FsmEvent::HoldTimerExpires
+        ));
         assert!(graceful(
             true,
             PeerGr::WithNotifications,
@@ -1949,7 +1842,11 @@ mod tests {
             }
         ));
         // ...except a Hard Reset
-        assert!(!graceful(true, PeerGr::WithNotifications, cease(CEASE_HARD_RESET)));
+        assert!(!graceful(
+            true,
+            PeerGr::WithNotifications,
+            cease(CEASE_HARD_RESET)
+        ));
     }
 
     #[test]
@@ -2049,7 +1946,10 @@ mod tests {
                 Fsm::new(test_config())
             };
             let before = fsm.state();
-            assert!(matches!(fsm.handle_event(FsmEvent::Wakeup), FsmAction::Wakeup));
+            assert!(matches!(
+                fsm.handle_event(FsmEvent::Wakeup),
+                FsmAction::Wakeup
+            ));
             assert_eq!(fsm.state(), before);
         }
     }
@@ -2178,7 +2078,7 @@ mod tests {
 
         // Simulate receiving UPDATE with invalid ORIGIN
         let action = fsm.handle_event(FsmEvent::UpdateMsgErr {
-            subcode: 6, // Invalid ORIGIN Attribute
+            subcode: 6,    // Invalid ORIGIN Attribute
             data: vec![5], // The invalid origin value
         });
 

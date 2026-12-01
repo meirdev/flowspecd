@@ -21,7 +21,7 @@ pub struct RuleStats {
 
 /// Reads the current per-rule counters. Handed to the metrics server, which
 /// calls it from its own thread on every scrape.
-pub type StatsSource = Box<dyn Fn() -> Vec<RuleStats> + Send>;
+pub type StatsSource = Box<dyn Fn() -> Vec<RuleStats> + Send + Sync>;
 
 /// A packet filter that enforces FlowSpec rules.
 ///

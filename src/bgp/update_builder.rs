@@ -109,8 +109,7 @@ impl UpdateBuilder {
                 path_attrs.extend(build_local_pref_attr());
             }
 
-            let actions: Vec<&TrafficAction> =
-                self.announces.iter().flat_map(|(_, a)| a).collect();
+            let actions: Vec<&TrafficAction> = self.announces.iter().flat_map(|(_, a)| a).collect();
             path_attrs.extend(build_extended_communities(&actions));
         }
 
@@ -143,10 +142,16 @@ impl Default for UpdateBuilder {
 pub fn end_of_rib(afi: Afi) -> Vec<u8> {
     let [afi_hi, afi_lo] = (afi as u16).to_be_bytes();
     vec![
-        0x00, 0x00, // no withdrawn routes
-        0x00, 0x06, // path attribute length
-        0x80, ATTR_MP_UNREACH_NLRI, 0x03, // optional, three octets
-        afi_hi, afi_lo, SAFI_FLOWSPEC,
+        0x00,
+        0x00, // no withdrawn routes
+        0x00,
+        0x06, // path attribute length
+        0x80,
+        ATTR_MP_UNREACH_NLRI,
+        0x03, // optional, three octets
+        afi_hi,
+        afi_lo,
+        SAFI_FLOWSPEC,
     ]
 }
 
@@ -201,10 +206,13 @@ fn build_as_path_attrs(context: &PathContext) -> Vec<u8> {
 /// Build LOCAL_PREF attribute (default 100)
 fn build_local_pref_attr() -> Vec<u8> {
     vec![
-        0x40,            // Flags: Transitive, Well-known
+        0x40, // Flags: Transitive, Well-known
         ATTR_LOCAL_PREF,
-        0x04,            // Length: 4 bytes
-        0x00, 0x00, 0x00, 0x64, // Value: 100
+        0x04, // Length: 4 bytes
+        0x00,
+        0x00,
+        0x00,
+        0x64, // Value: 100
     ]
 }
 
@@ -343,21 +351,39 @@ pub fn encode_flowspec_nlri(nlri: &FlowSpecNlri) -> Vec<u8> {
 /// Encode a single FlowSpec component
 pub fn encode_component(component: &Component) -> Vec<u8> {
     match component {
-        Component::DestinationPrefix(prefix) => encode_prefix_component(ComponentType::DestinationPrefix, prefix),
-        Component::SourcePrefix(prefix) => encode_prefix_component(ComponentType::SourcePrefix, prefix),
-        Component::DestinationPrefixV6(prefix) => encode_prefix_v6_component(ComponentType::DestinationPrefix, prefix),
-        Component::SourcePrefixV6(prefix) => encode_prefix_v6_component(ComponentType::SourcePrefix, prefix),
-        Component::IpProtocol(matches) => encode_numeric_component(ComponentType::IpProtocol, matches),
+        Component::DestinationPrefix(prefix) => {
+            encode_prefix_component(ComponentType::DestinationPrefix, prefix)
+        }
+        Component::SourcePrefix(prefix) => {
+            encode_prefix_component(ComponentType::SourcePrefix, prefix)
+        }
+        Component::DestinationPrefixV6(prefix) => {
+            encode_prefix_v6_component(ComponentType::DestinationPrefix, prefix)
+        }
+        Component::SourcePrefixV6(prefix) => {
+            encode_prefix_v6_component(ComponentType::SourcePrefix, prefix)
+        }
+        Component::IpProtocol(matches) => {
+            encode_numeric_component(ComponentType::IpProtocol, matches)
+        }
         Component::Port(matches) => encode_numeric_component(ComponentType::Port, matches),
-        Component::DestinationPort(matches) => encode_numeric_component(ComponentType::DestinationPort, matches),
-        Component::SourcePort(matches) => encode_numeric_component(ComponentType::SourcePort, matches),
+        Component::DestinationPort(matches) => {
+            encode_numeric_component(ComponentType::DestinationPort, matches)
+        }
+        Component::SourcePort(matches) => {
+            encode_numeric_component(ComponentType::SourcePort, matches)
+        }
         Component::IcmpType(matches) => encode_numeric_component(ComponentType::IcmpType, matches),
         Component::IcmpCode(matches) => encode_numeric_component(ComponentType::IcmpCode, matches),
         Component::TcpFlags(matches) => encode_bitmask_component(ComponentType::TcpFlags, matches),
-        Component::PacketLength(matches) => encode_numeric_component(ComponentType::PacketLength, matches),
+        Component::PacketLength(matches) => {
+            encode_numeric_component(ComponentType::PacketLength, matches)
+        }
         Component::Dscp(matches) => encode_numeric_component(ComponentType::Dscp, matches),
         Component::Fragment(matches) => encode_bitmask_component(ComponentType::Fragment, matches),
-        Component::FlowLabel(matches) => encode_numeric_component(ComponentType::FlowLabel, matches),
+        Component::FlowLabel(matches) => {
+            encode_numeric_component(ComponentType::FlowLabel, matches)
+        }
     }
 }
 
@@ -454,10 +480,10 @@ fn encode_bitmask_op(op: &super::flowspec::BitmaskOp, is_last: bool) -> u8 {
 /// Encode a numeric value based on length field
 fn encode_numeric_value(value: u64, len: u8) -> Vec<u8> {
     match len {
-        0 => vec![value as u8],                          // 1 byte
-        1 => (value as u16).to_be_bytes().to_vec(),      // 2 bytes
-        2 => (value as u32).to_be_bytes().to_vec(),      // 4 bytes
-        _ => value.to_be_bytes().to_vec(),               // 8 bytes
+        0 => vec![value as u8],                     // 1 byte
+        1 => (value as u16).to_be_bytes().to_vec(), // 2 bytes
+        2 => (value as u32).to_be_bytes().to_vec(), // 4 bytes
+        _ => value.to_be_bytes().to_vec(),          // 8 bytes
     }
 }
 
@@ -470,7 +496,7 @@ fn encode_traffic_action(action: &TrafficAction) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::flowspec::{NumericOp, BitmaskOp};
+    use crate::bgp::flowspec::{BitmaskOp, NumericOp};
 
     #[test]
     fn test_encode_destination_prefix() {
@@ -607,7 +633,11 @@ mod tests {
         use crate::bgp::attributes::PathAttribute;
         for context in [
             PathContext::default(),
-            PathContext { local_as: 4_200_000_001, ebgp: true, peer_four_octet_as: false },
+            PathContext {
+                local_as: 4_200_000_001,
+                ebgp: true,
+                peer_four_octet_as: false,
+            },
         ] {
             let attrs = announce_attrs(context);
             assert!(matches!(attrs[0], PathAttribute::MpReachNlri(_)));
@@ -632,7 +662,9 @@ mod tests {
         });
         // AS_SEQUENCE of one 4-octet AS, and no LOCAL_PREF
         assert!(attrs.contains(&PathAttribute::AsPath(vec![2, 1, 0, 0, 0xFD, 0xE9])));
-        assert!(!attrs.iter().any(|a| matches!(a, PathAttribute::LocalPref(_))));
+        assert!(!attrs
+            .iter()
+            .any(|a| matches!(a, PathAttribute::LocalPref(_))));
     }
 
     #[test]
@@ -649,7 +681,9 @@ mod tests {
         // A small AS fits the 2-octet path; no AS4_PATH needed
         let attrs = old_peer(65001);
         assert!(attrs.contains(&PathAttribute::AsPath(vec![2, 1, 0xFD, 0xE9])));
-        assert!(!attrs.iter().any(|a| matches!(a, PathAttribute::Unknown { type_code: 17, .. })));
+        assert!(!attrs
+            .iter()
+            .any(|a| matches!(a, PathAttribute::Unknown { type_code: 17, .. })));
 
         // A large AS: AS_TRANS in AS_PATH, the real number in AS4_PATH
         let attrs = old_peer(4_200_000_001);
@@ -712,7 +746,9 @@ mod tests {
     fn test_debug_full_update() {
         use crate::bgp::command::parse_command;
 
-        let cmd = parse_command("announce flowspec destination-port =80 protocol =tcp then discard").unwrap();
+        let cmd =
+            parse_command("announce flowspec destination-port =80 protocol =tcp then discard")
+                .unwrap();
 
         let mut builder = UpdateBuilder::new();
         builder.announce(cmd.flowspec, cmd.actions);

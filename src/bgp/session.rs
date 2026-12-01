@@ -8,8 +8,7 @@ use super::attributes::PathAttribute;
 use super::flowspec::NlriList;
 use super::{
     ErrorCode, Header, MessageType, Notification, Open, OpenOptions, Update, BGP_HEADER_LEN,
-    BGP_MARKER,
-    BGP_MAX_MESSAGE_LEN, BGP_VERSION,
+    BGP_MARKER, BGP_MAX_MESSAGE_LEN, BGP_VERSION,
 };
 
 #[derive(Debug, Error)]
@@ -93,10 +92,11 @@ pub fn decode_message(buf: &[u8]) -> Result<Option<(Message, usize)>> {
     let message = match type_code {
         1 => Message::Open(decode_open(body)?),
         2 => {
-            let (_, update) = Update::from_bytes((body, 0)).map_err(|e| SessionError::BadUpdate {
-                subcode: update_error_subcode(body),
-                reason: e.to_string(),
-            })?;
+            let (_, update) =
+                Update::from_bytes((body, 0)).map_err(|e| SessionError::BadUpdate {
+                    subcode: update_error_subcode(body),
+                    reason: e.to_string(),
+                })?;
             Message::Update(update)
         }
         3 => {
@@ -178,7 +178,10 @@ pub enum Message {
     Notification(Notification),
     Keepalive,
     /// RFC 2918: the peer asks for our routes of this family again
-    RouteRefresh { afi: u16, safi: u8 },
+    RouteRefresh {
+        afi: u16,
+        safi: u8,
+    },
 }
 
 #[derive(Debug)]
@@ -307,9 +310,7 @@ impl Session {
 }
 
 /// Extract FlowSpec NLRIs from UPDATE path attributes (announcements)
-pub fn extract_flowspec(
-    attrs: &[PathAttribute],
-) -> std::result::Result<NlriList, DekuError> {
+pub fn extract_flowspec(attrs: &[PathAttribute]) -> std::result::Result<NlriList, DekuError> {
     let mut nlris = NlriList::default();
     for attr in attrs {
         if let PathAttribute::MpReachNlri(mp) = attr {
@@ -369,7 +370,11 @@ mod tests {
         let msg = frame(1, &OPEN_BODY);
         // Every strict prefix of a valid message is "incomplete", never an error
         for cut in 0..msg.len() {
-            assert!(decode_message(&msg[..cut]).unwrap().is_none(), "cut {}", cut);
+            assert!(
+                decode_message(&msg[..cut]).unwrap().is_none(),
+                "cut {}",
+                cut
+            );
         }
         assert!(decode_message(&msg).unwrap().is_some());
     }
@@ -422,7 +427,9 @@ mod tests {
 
     #[test]
     fn test_decode_route_refresh() {
-        let (msg, used) = decode_message(&frame(5, &[0, 2, 0xFF, 133])).unwrap().unwrap();
+        let (msg, used) = decode_message(&frame(5, &[0, 2, 0xFF, 133]))
+            .unwrap()
+            .unwrap();
         // The reserved octet is ignored
         assert!(matches!(msg, Message::RouteRefresh { afi: 2, safi: 133 }));
         assert_eq!(used, 23);
@@ -498,14 +505,16 @@ mod tests {
         use crate::bgp::attributes::parse_path_attributes;
 
         // FlowSpec VPN (SAFI 134) is not interpreted as plain FlowSpec
-        let attrs =
-            parse_path_attributes(&[0x80, 0x0E, 0x09, 0x00, 0x01, 0x86, 0x00, 0x00, 0x03, 0x05, 0x81, 0x50])
-                .unwrap();
+        let attrs = parse_path_attributes(&[
+            0x80, 0x0E, 0x09, 0x00, 0x01, 0x86, 0x00, 0x00, 0x03, 0x05, 0x81, 0x50,
+        ])
+        .unwrap();
         assert!(extract_flowspec(&attrs).unwrap().nlris.is_empty());
 
-        let attrs =
-            parse_path_attributes(&[0x80, 0x0E, 0x09, 0x00, 0x01, 0x85, 0x00, 0x00, 0x03, 0x05, 0x81, 0x50])
-                .unwrap();
+        let attrs = parse_path_attributes(&[
+            0x80, 0x0E, 0x09, 0x00, 0x01, 0x85, 0x00, 0x00, 0x03, 0x05, 0x81, 0x50,
+        ])
+        .unwrap();
         assert_eq!(extract_flowspec(&attrs).unwrap().nlris.len(), 1);
     }
 }

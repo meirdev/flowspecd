@@ -217,7 +217,11 @@ impl fmt::Display for Sample {
                 .filter(|(bit, _)| flags & (1 << bit) != 0)
                 .map(|(_, name)| *name)
                 .collect();
-            write!(f, " flags {}", if names.is_empty() { "none" } else { &names })?;
+            write!(
+                f,
+                " flags {}",
+                if names.is_empty() { "none" } else { &names }
+            )?;
         }
         if let Some((icmp_type, code)) = self.icmp {
             write!(f, " type {} code {}", icmp_type, code)?;

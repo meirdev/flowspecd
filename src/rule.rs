@@ -357,9 +357,7 @@ fn compile_match(nlri: &FlowSpecNlri) -> Result<FlowMatch, CompileError> {
             (Component::TcpFlags(v), _) => {
                 m.tcp_flags = Some(bitmask("tcp-flags", v, TCP_FLAGS_BITS, !TCP_FLAGS_BITS)?)
             }
-            (Component::Fragment(v), _) => {
-                m.fragment = Some(bitmask("fragment", v, frag_bits, 0)?)
-            }
+            (Component::Fragment(v), _) => m.fragment = Some(bitmask("fragment", v, frag_bits, 0)?),
         }
     }
 
@@ -573,7 +571,7 @@ fn compile_action(ext_communities: &[u8]) -> Result<Action, CompileError> {
     // The S and T bits of the traffic-action community
     let mut traffic_action = None;
 
-    for chunk in ext_communities.chunks_exact(8) {
+    for chunk in ext_communities.as_chunks::<8>().0 {
         // Communities that are not FlowSpec actions (route targets, ...) fail
         // to decode and are not ours to interpret
         let Ok((_, community)) = TrafficAction::from_bytes((chunk, 0)) else {
@@ -732,7 +730,11 @@ mod tests {
         assert_eq!(set.ranges(), &[(0, 255)]);
         // no bits is always false
         assert_eq!(
-            numeric("protocol", &[num(false, false, false, false, 6)], MAX_PROTOCOL),
+            numeric(
+                "protocol",
+                &[num(false, false, false, false, 6)],
+                MAX_PROTOCOL
+            ),
             Err(CompileError::Unsatisfiable("protocol"))
         );
     }
@@ -802,8 +804,12 @@ mod tests {
         // SYN set AND ACK clear -> one test: (flags & 0x12) == 0x02
         let tests = bitmask(
             "f",
-            &[bits(true, false, false, 0x02), bits(false, true, true, 0x10)],
-            TCP_FLAGS_BITS, !TCP_FLAGS_BITS
+            &[
+                bits(true, false, false, 0x02),
+                bits(false, true, true, 0x10),
+            ],
+            TCP_FLAGS_BITS,
+            !TCP_FLAGS_BITS,
         )
         .unwrap();
         assert_eq!(
@@ -816,32 +822,66 @@ mod tests {
 
         // SYN set AND SYN clear can never match
         assert_eq!(
-            bitmask("tcp-flags", &[bits(true, false, false, 0x02), bits(false, true, true, 0x02)], TCP_FLAGS_BITS, !TCP_FLAGS_BITS),
+            bitmask(
+                "tcp-flags",
+                &[
+                    bits(true, false, false, 0x02),
+                    bits(false, true, true, 0x02)
+                ],
+                TCP_FLAGS_BITS,
+                !TCP_FLAGS_BITS
+            ),
             Err(CompileError::Unsatisfiable("tcp-flags"))
         );
 
         // "any of no bits" is false
-        assert!(bitmask("f", &[bits(false, false, false, 0)], TCP_FLAGS_BITS, !TCP_FLAGS_BITS).is_err());
+        assert!(bitmask(
+            "f",
+            &[bits(false, false, false, 0)],
+            TCP_FLAGS_BITS,
+            !TCP_FLAGS_BITS
+        )
+        .is_err());
     }
 
     #[test]
     fn test_tcp_flag_bits_in_the_data_offset_never_match() {
         // A 2-octet value with a bit in the data offset nibble, which the
         // packet field never has set
-        let all = |not| bitmask("f", &[bits(true, not, false, 0x1002)], TCP_FLAGS_BITS, !TCP_FLAGS_BITS);
+        let all = |not| {
+            bitmask(
+                "f",
+                &[bits(true, not, false, 0x1002)],
+                TCP_FLAGS_BITS,
+                !TCP_FLAGS_BITS,
+            )
+        };
         // "all of these set" can never be true...
         assert_eq!(all(false), Err(CompileError::Unsatisfiable("f")));
         // ...and "not all set" always is
         assert_eq!(all(true).unwrap(), vec![BitMatch { mask: 0, value: 0 }]);
         // "any set" just loses the impossible bit
-        let any = bitmask("f", &[bits(false, false, false, 0x1002)], TCP_FLAGS_BITS, !TCP_FLAGS_BITS);
-        assert_eq!(any.unwrap(), vec![BitMatch { mask: 0x02, value: 0x02 }]);
+        let any = bitmask(
+            "f",
+            &[bits(false, false, false, 0x1002)],
+            TCP_FLAGS_BITS,
+            !TCP_FLAGS_BITS,
+        );
+        assert_eq!(
+            any.unwrap(),
+            vec![BitMatch {
+                mask: 0x02,
+                value: 0x02
+            }]
+        );
     }
 
     #[test]
     fn test_dscp_uses_six_bits() {
         // 0xEE with the two upper bits ignored is 46
-        let nlri = v4(vec![Component::Dscp(vec![num(false, false, true, false, 0xEE)])]);
+        let nlri = v4(vec![Component::Dscp(vec![num(
+            false, false, true, false, 0xEE,
+        )])]);
         let rule = Rule::compile(&nlri, &DISCARD).unwrap();
         assert_eq!(rule.matches.dscp.unwrap().ranges(), &[(46, 46)]);
     }
@@ -938,7 +978,10 @@ mod tests {
         };
         assert_eq!(rate(0x06, 0.0).unwrap().verdict, Verdict::Drop);
         assert_eq!(rate(0x06, -5.0).unwrap().verdict, Verdict::Drop);
-        assert_eq!(rate(0x06, 1000.0).unwrap().verdict, Verdict::LimitBytes(1000));
+        assert_eq!(
+            rate(0x06, 1000.0).unwrap().verdict,
+            Verdict::LimitBytes(1000)
+        );
         assert_eq!(rate(0x06, 0.25).unwrap().verdict, Verdict::LimitBytes(1));
         assert_eq!(rate(0x0c, 50.0).unwrap().verdict, Verdict::LimitPackets(50));
         assert_eq!(rate(0x06, f32::INFINITY).unwrap().verdict, Verdict::Accept);
@@ -971,7 +1014,11 @@ mod tests {
         // No traffic-action community: evaluation stops
         assert!(!compile_action(&DISCARD).unwrap().continues);
         // The S bit alone does not make a rule continue
-        assert!(!compile_action(&[0x80, 0x07, 0, 0, 0, 0, 0, 0x02]).unwrap().continues);
+        assert!(
+            !compile_action(&[0x80, 0x07, 0, 0, 0, 0, 0, 0x02])
+                .unwrap()
+                .continues
+        );
 
         // It combines with the other actions
         let mut marked = vec![0x80, 0x09, 0, 0, 0, 0, 0, 46];
@@ -1029,7 +1076,11 @@ mod tests {
 
     #[test]
     fn test_rule_id_is_stable_and_distinct() {
-        let port = |v| v4(vec![Component::DestinationPort(vec![num(false, false, true, false, v)])]);
+        let port = |v| {
+            v4(vec![Component::DestinationPort(vec![num(
+                false, false, true, false, v,
+            )])])
+        };
         let a = Rule::compile(&port(80), &DISCARD).unwrap();
         let b = Rule::compile(&port(80), &[]).unwrap();
         let c = Rule::compile(&port(81), &DISCARD).unwrap();

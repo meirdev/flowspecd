@@ -59,7 +59,7 @@ fn config_message(sequence: u32, group: u16, attribute: u16, value: &[u8]) -> Ve
     message.extend_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes());
     message.extend_from_slice(&sequence.to_ne_bytes());
     message.extend_from_slice(&0u32.to_ne_bytes()); // to the kernel
-    // nfgenmsg: family (unspecified), version 0, the group in network order
+                                                    // nfgenmsg: family (unspecified), version 0, the group in network order
     message.extend_from_slice(&[0, 0]);
     message.extend_from_slice(&group.to_be_bytes());
     message.extend_from_slice(&(attribute_len as u16).to_ne_bytes());
@@ -269,7 +269,10 @@ mod tests {
             .filter(|(kind, _)| *kind == NFNL_SUBSYS_ULOG << 8)
             .filter_map(|(_, body)| logged_packet(body))
             .collect();
-        assert_eq!(found, vec![("fs_0123456789abcdef".to_string(), &packet[..])]);
+        assert_eq!(
+            found,
+            vec![("fs_0123456789abcdef".to_string(), &packet[..])]
+        );
     }
 
     #[test]

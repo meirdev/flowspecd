@@ -1,10 +1,12 @@
-.PHONY: fmt fix compile-musl test test-xdp test-e2e
+.PHONY: fmt lint compile-musl test test-xdp test-e2e
 
 fmt:
-	cargo +nightly fmt
+	cargo fmt
 
-fix:
-	__CARGO_FIX_YOLO=1 cargo +nightly fix
+# What CI checks besides the tests: formatting, and no clippy warnings
+lint:
+	cargo fmt --check
+	cargo clippy --all-targets -- -D warnings
 
 compile-musl:
 	cargo build --target x86_64-unknown-linux-musl --release
