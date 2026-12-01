@@ -126,7 +126,8 @@ impl Nftables {
 
 impl Nftables {
     fn check_rule(&self, rule: &Rule) -> Result<(), NftError> {
-        let (body, _) = render_ruleset(CHECK_TABLE_NAME, std::slice::from_ref(rule), self.sampling)?;
+        let (body, _) =
+            render_ruleset(CHECK_TABLE_NAME, std::slice::from_ref(rule), self.sampling)?;
         if self.dry_run {
             return Ok(());
         }
@@ -395,7 +396,10 @@ fn render_ruleset(
                     script.push_str(&format!("add rule inet {} {} {}\n", table, id, sample));
                 }
                 script.push_str(&format!("add rule inet {} {} {}\n", table, id, statements));
-                script.push_str(&format!("add chain inet {} {}\n", table, alternatives_chain));
+                script.push_str(&format!(
+                    "add chain inet {} {}\n",
+                    table, alternatives_chain
+                ));
                 for matches in &alternatives {
                     script.push_str(&format!(
                         "add rule inet {} {} {} goto {}\n",
@@ -675,27 +679,72 @@ type FragCover = (&'static [FragState], &'static [&'static str]);
 
 /// IPv4: `ip frag-off` is DF (0x4000), MF (0x2000) and a 13-bit offset
 const FRAG_COVERS_V4: &[FragCover] = &[
-    (&[FragState::Middle, FragState::Last], &["ip frag-off & 0x1fff != 0"]),
-    (&[FragState::Whole, FragState::First], &["ip frag-off & 0x1fff == 0"]),
-    (&[FragState::First, FragState::Middle], &["ip frag-off & 0x2000 != 0"]),
-    (&[FragState::Whole, FragState::Last], &["ip frag-off & 0x2000 == 0"]),
+    (
+        &[FragState::Middle, FragState::Last],
+        &["ip frag-off & 0x1fff != 0"],
+    ),
+    (
+        &[FragState::Whole, FragState::First],
+        &["ip frag-off & 0x1fff == 0"],
+    ),
+    (
+        &[FragState::First, FragState::Middle],
+        &["ip frag-off & 0x2000 != 0"],
+    ),
+    (
+        &[FragState::Whole, FragState::Last],
+        &["ip frag-off & 0x2000 == 0"],
+    ),
     (&[FragState::Whole], &["ip frag-off & 0x3fff == 0"]),
     (&[FragState::First], &["ip frag-off & 0x3fff == 0x2000"]),
-    (&[FragState::Middle], &["ip frag-off & 0x1fff != 0 ip frag-off & 0x2000 != 0"]),
-    (&[FragState::Last], &["ip frag-off & 0x1fff != 0 ip frag-off & 0x2000 == 0"]),
+    (
+        &[FragState::Middle],
+        &["ip frag-off & 0x1fff != 0 ip frag-off & 0x2000 != 0"],
+    ),
+    (
+        &[FragState::Last],
+        &["ip frag-off & 0x1fff != 0 ip frag-off & 0x2000 == 0"],
+    ),
 ];
 
 /// IPv6: the fragment extension header, present only on fragments. A whole
 /// packet either lacks it or carries an "atomic" one (offset 0, M 0).
 const FRAG_COVERS_V6: &[FragCover] = &[
-    (&[FragState::Middle, FragState::Last], &["frag frag-off != 0"]),
-    (&[FragState::Whole, FragState::First], &["exthdr frag missing", "frag frag-off 0"]),
-    (&[FragState::First, FragState::Middle], &["frag more-fragments 1"]),
-    (&[FragState::Whole, FragState::Last], &["exthdr frag missing", "frag more-fragments 0"]),
-    (&[FragState::Whole], &["exthdr frag missing", "frag frag-off 0 frag more-fragments 0"]),
-    (&[FragState::First], &["frag frag-off 0 frag more-fragments 1"]),
-    (&[FragState::Middle], &["frag frag-off != 0 frag more-fragments 1"]),
-    (&[FragState::Last], &["frag frag-off != 0 frag more-fragments 0"]),
+    (
+        &[FragState::Middle, FragState::Last],
+        &["frag frag-off != 0"],
+    ),
+    (
+        &[FragState::Whole, FragState::First],
+        &["exthdr frag missing", "frag frag-off 0"],
+    ),
+    (
+        &[FragState::First, FragState::Middle],
+        &["frag more-fragments 1"],
+    ),
+    (
+        &[FragState::Whole, FragState::Last],
+        &["exthdr frag missing", "frag more-fragments 0"],
+    ),
+    (
+        &[FragState::Whole],
+        &[
+            "exthdr frag missing",
+            "frag frag-off 0 frag more-fragments 0",
+        ],
+    ),
+    (
+        &[FragState::First],
+        &["frag frag-off 0 frag more-fragments 1"],
+    ),
+    (
+        &[FragState::Middle],
+        &["frag frag-off != 0 frag more-fragments 1"],
+    ),
+    (
+        &[FragState::Last],
+        &["frag frag-off != 0 frag more-fragments 0"],
+    ),
 ];
 
 /// Render one fragment bit test as alternative statement lists.
@@ -705,9 +754,8 @@ const FRAG_COVERS_V6: &[FragCover] = &[
 /// result means no packet can pass; one empty string means every packet does.
 fn fragment_alternatives(family: Family, test: &BitMatch) -> Vec<String> {
     let state_bits = FRAG_IS_FRAGMENT | FRAG_FIRST_FRAGMENT | FRAG_LAST_FRAGMENT;
-    let passes = |state: &FragState| {
-        (state.bits() & test.mask & state_bits) == (test.value & state_bits)
-    };
+    let passes =
+        |state: &FragState| (state.bits() & test.mask & state_bits) == (test.value & state_bits);
     let mut remaining: Vec<FragState> = FragState::ALL.into_iter().filter(passes).collect();
     let allowed = remaining.clone();
 
@@ -722,7 +770,10 @@ fn fragment_alternatives(family: Family, test: &BitMatch) -> Vec<String> {
         for (states, statements) in covers {
             // Use a cover only if it stays inside the allowed states and
             // every state in it is still needed
-            if states.iter().all(|s| allowed.contains(s) && remaining.contains(s)) {
+            if states
+                .iter()
+                .all(|s| allowed.contains(s) && remaining.contains(s))
+            {
                 remaining.retain(|s| !states.contains(s));
                 options.extend(statements.iter().map(|s| s.to_string()));
             }
@@ -1012,11 +1063,20 @@ mod tests {
             // Mark and carry on
             rule(Afi::Ipv4, &[0x05, 0x81, 0x51], &with(&MARK_46)),
             // Drop what is over the rate, mark the rest and carry on
-            rule(Afi::Ipv4, &[0x05, 0x81, 0x52], &with(&[&rate_bytes(1000.0)[..], &MARK_46].concat())),
+            rule(
+                Afi::Ipv4,
+                &[0x05, 0x81, 0x52],
+                &with(&[&rate_bytes(1000.0)[..], &MARK_46].concat()),
+            ),
             // Dropping is final whatever the T bit says
             rule(Afi::Ipv4, &[0x05, 0x81, 0x53], &with(&DISCARD)),
         ]);
-        let port = |n: u8| format!("add rule inet t filter meta nfproto ipv4 meta l4proto {{ 6, 17 }} th dport {}", n);
+        let port = |n: u8| {
+            format!(
+                "add rule inet t filter meta nfproto ipv4 meta l4proto {{ 6, 17 }} th dport {}",
+                n
+            )
+        };
         assert_eq!(
             script,
             [
@@ -1101,7 +1161,10 @@ mod tests {
                 "add counter inet t A_d".to_string(),
                 // Sampling comes first: the rule after it ends evaluation
                 format!("add rule inet t filter {} {}", matches, SAMPLE_A),
-                format!("add rule inet t filter {} counter name \"A_d\" drop comment \"A\"", matches),
+                format!(
+                    "add rule inet t filter {} counter name \"A_d\" drop comment \"A\"",
+                    matches
+                ),
                 // A rule without the S bit is as it always was
                 "add counter inet t B_d".to_string(),
                 "add rule inet t filter meta nfproto ipv4 meta l4proto { 6, 17 } th dport 81 \
@@ -1118,7 +1181,10 @@ mod tests {
             plain,
             [
                 "add counter inet t A_d".to_string(),
-                format!("add rule inet t filter {} counter name \"A_d\" drop comment \"A\"", matches),
+                format!(
+                    "add rule inet t filter {} counter name \"A_d\" drop comment \"A\"",
+                    matches
+                ),
             ]
         );
         assert!(objects.limits.is_empty());
@@ -1137,30 +1203,47 @@ mod tests {
             script[2..],
             [
                 format!("add rule inet t filter {} {}", dport, SAMPLE_A),
-                format!("add rule inet t filter {} counter name \"A_m\" accept comment \"A\"", dport),
+                format!(
+                    "add rule inet t filter {} counter name \"A_m\" accept comment \"A\"",
+                    dport
+                ),
                 format!("add rule inet t filter {} {}", sport, SAMPLE_A),
-                format!("add rule inet t filter {} counter name \"A_m\" accept comment \"A\"", sport),
+                format!(
+                    "add rule inet t filter {} counter name \"A_m\" accept comment \"A\"",
+                    sport
+                ),
             ]
         );
 
         // Rate limited: sampled before the limiter decides
         let communities = [&rate_bytes(1000.0)[..], &SAMPLE].concat();
-        let (script, objects) = sampled_ruleset(&[rule(Afi::Ipv4, &[0x05, 0x81, 0x50], &communities)]);
+        let (script, objects) =
+            sampled_ruleset(&[rule(Afi::Ipv4, &[0x05, 0x81, 0x50], &communities)]);
         let matches = "meta nfproto ipv4 meta l4proto { 6, 17 } th dport 80";
-        assert_eq!(script[7], format!("add rule inet t filter {} {}", matches, SAMPLE_A));
+        assert_eq!(
+            script[7],
+            format!("add rule inet t filter {} {}", matches, SAMPLE_A)
+        );
         assert_eq!(
             script[8],
-            format!("add rule inet t filter {} counter name \"A_m\" goto A comment \"A\"", matches)
+            format!(
+                "add rule inet t filter {} counter name \"A_m\" goto A comment \"A\"",
+                matches
+            )
         );
         assert_eq!(objects.limits.len(), 2);
 
         // Evaluation goes on: no verdict after either rule
-        let (script, _) = sampled_ruleset(&[rule(Afi::Ipv4, &[0x05, 0x81, 0x50], &SAMPLE_CONTINUE)]);
+        let (script, _) =
+            sampled_ruleset(&[rule(Afi::Ipv4, &[0x05, 0x81, 0x50], &SAMPLE_CONTINUE)]);
         assert_eq!(
             script[2..],
             [
                 format!("add rule inet t filter {} {}", matches, SAMPLE_A),
-                format!("add rule inet t filter {} counter name \"A_m\" comment \"A\"", matches),
+                format!(
+                    "add rule inet t filter {} counter name \"A_m\" comment \"A\"",
+                    matches
+                ),
             ]
         );
 
@@ -1180,7 +1263,11 @@ mod tests {
 
     #[test]
     fn test_transaction_replaces_sample_limiter_when_the_rate_changes() {
-        let rules = [rule(Afi::Ipv4, &[0x05, 0x81, 0x50], &[&DISCARD[..], &SAMPLE].concat())];
+        let rules = [rule(
+            Afi::Ipv4,
+            &[0x05, 0x81, 0x50],
+            &[&DISCARD[..], &SAMPLE].concat(),
+        )];
         let (_, before) = render_ruleset("t", &rules, SAMPLING).unwrap();
         let faster = Some(Sampling {
             rate: 50,
@@ -1242,7 +1329,11 @@ mod tests {
         let previous = Objects {
             chains: set(&["old", "kept"]),
             counters: set(&["old_m", "old_d", "kept_m"]),
-            limits: limits(&[("same_l", "10/second"), ("changed_l", "10/second"), ("old_l", "5/second")]),
+            limits: limits(&[
+                ("same_l", "10/second"),
+                ("changed_l", "10/second"),
+                ("old_l", "5/second"),
+            ]),
         };
         let current = Objects {
             chains: set(&["kept"]),

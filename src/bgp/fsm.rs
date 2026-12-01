@@ -11,8 +11,8 @@ use tokio::sync::mpsc;
 use super::command::PipeCommand;
 use super::flowspec::{FlowSpecNlri, TrafficAction};
 use super::session::{Message, Session, SessionError};
-use super::update_builder::{PathContext, UpdateBuilder};
 use super::update_builder::end_of_rib;
+use super::update_builder::{PathContext, UpdateBuilder};
 use super::validate::{check_attributes, AttrCheck, AttrContext};
 use super::{
     Afi, ErrorCode, Notification, Open, OpenOptions, PeerCapabilities, Safi, Update,
@@ -93,15 +93,9 @@ pub enum FsmEvent {
     /// Event 19: Valid OPEN message received
     BgpOpen(Open),
     /// Event 21: BGP header error
-    BgpHeaderErr {
-        subcode: u8,
-        data: Vec<u8>,
-    },
+    BgpHeaderErr { subcode: u8, data: Vec<u8> },
     /// Event 22: OPEN message error
-    BgpOpenMsgErr {
-        subcode: u8,
-        data: Vec<u8>,
-    },
+    BgpOpenMsgErr { subcode: u8, data: Vec<u8> },
     /// Event 24: NOTIFICATION with version error
     NotifMsgVerErr,
     /// Event 25: NOTIFICATION message received
@@ -111,10 +105,7 @@ pub enum FsmEvent {
     /// Event 27: UPDATE message received
     UpdateMsg(Update),
     /// Event 28: UPDATE message error
-    UpdateMsgErr {
-        subcode: u8,
-        data: Vec<u8>,
-    },
+    UpdateMsgErr { subcode: u8, data: Vec<u8> },
 
     // === Command Events ===
     /// Command received from named pipe
@@ -733,7 +724,10 @@ impl Fsm {
                     Operation::Withdraw => (None, Some(cmd.flowspec)),
                 };
 
-                (FsmState::Established, FsmAction::SendUpdate { announce, withdraw })
+                (
+                    FsmState::Established,
+                    FsmAction::SendUpdate { announce, withdraw },
+                )
             }
 
             // Not established: the route is recorded and sent once it is
@@ -1435,7 +1429,10 @@ impl Fsm {
 
     /// Execute an action returned by handle_event
     /// Returns an optional follow-up event that should be processed
-    pub async fn execute_action(&mut self, action: FsmAction) -> Result<Option<FsmEvent>, FsmError> {
+    pub async fn execute_action(
+        &mut self,
+        action: FsmAction,
+    ) -> Result<Option<FsmEvent>, FsmError> {
         match action {
             FsmAction::None => Ok(None),
 
@@ -1526,10 +1523,7 @@ impl Fsm {
                 data,
             } => {
                 if let Some(ref mut session) = self.session {
-                    info!(
-                        "Sending NOTIFICATION {:?} subcode {}",
-                        error_code, subcode
-                    );
+                    info!("Sending NOTIFICATION {:?} subcode {}", error_code, subcode);
                     // The session is over whether or not this gets out
                     let sent = session.send_notification(error_code, subcode, data).await;
                     self.release_resources();
@@ -1596,7 +1590,8 @@ impl Fsm {
                 let peer = PeerInfo::new(&self.config, peer);
                 for (nlri, actions) in &self.local_routes {
                     if nlri.afi == family {
-                        send_flowspec(session, &peer, Some((nlri, actions.as_slice())), None).await?;
+                        send_flowspec(session, &peer, Some((nlri, actions.as_slice())), None)
+                            .await?;
                     }
                 }
                 Ok(None)
@@ -1838,7 +1833,9 @@ mod tests {
         assert_eq!(fsm.local_routes.len(), 2);
 
         // Re-announcing replaces, withdrawing removes
-        fsm.handle_event(cmd("announce flowspec destination-port =80 then rate-limit 1000"));
+        fsm.handle_event(cmd(
+            "announce flowspec destination-port =80 then rate-limit 1000",
+        ));
         assert_eq!(fsm.local_routes.len(), 2);
         fsm.handle_event(cmd("withdraw flowspec destination-port =443"));
         assert_eq!(fsm.local_routes.len(), 1);
@@ -1858,7 +1855,8 @@ mod tests {
         fsm.handle_event(FsmEvent::BgpOpen(Open::new(65002, 90, 0x0A000002)));
         fsm.handle_event(FsmEvent::KeepAliveMsg);
 
-        let cmd = parse_pipe_command("announce flowspec destination-port =80 then discard").unwrap();
+        let cmd =
+            parse_pipe_command("announce flowspec destination-port =80 then discard").unwrap();
         let action = fsm.handle_event(FsmEvent::CommandReceived(cmd));
         assert!(matches!(action, FsmAction::SendUpdate { .. }));
 
@@ -1917,10 +1915,18 @@ mod tests {
     #[test]
     fn test_lost_connection_is_graceful_with_a_gr_peer() {
         assert!(graceful(true, PeerGr::Plain, FsmEvent::TcpConnectionFails));
-        assert!(graceful(true, PeerGr::WithNotifications, FsmEvent::TcpConnectionFails));
+        assert!(graceful(
+            true,
+            PeerGr::WithNotifications,
+            FsmEvent::TcpConnectionFails
+        ));
         // Not if the peer does not do Graceful Restart, or we do not
         assert!(!graceful(true, PeerGr::None, FsmEvent::TcpConnectionFails));
-        assert!(!graceful(false, PeerGr::Plain, FsmEvent::TcpConnectionFails));
+        assert!(!graceful(
+            false,
+            PeerGr::Plain,
+            FsmEvent::TcpConnectionFails
+        ));
     }
 
     #[test]
@@ -1939,7 +1945,11 @@ mod tests {
 
         // RFC 8538: with the N bit on both sides they are graceful...
         assert!(graceful(true, PeerGr::WithNotifications, cease(6)));
-        assert!(graceful(true, PeerGr::WithNotifications, FsmEvent::HoldTimerExpires));
+        assert!(graceful(
+            true,
+            PeerGr::WithNotifications,
+            FsmEvent::HoldTimerExpires
+        ));
         assert!(graceful(
             true,
             PeerGr::WithNotifications,
@@ -1949,7 +1959,11 @@ mod tests {
             }
         ));
         // ...except a Hard Reset
-        assert!(!graceful(true, PeerGr::WithNotifications, cease(CEASE_HARD_RESET)));
+        assert!(!graceful(
+            true,
+            PeerGr::WithNotifications,
+            cease(CEASE_HARD_RESET)
+        ));
     }
 
     #[test]
@@ -2049,7 +2063,10 @@ mod tests {
                 Fsm::new(test_config())
             };
             let before = fsm.state();
-            assert!(matches!(fsm.handle_event(FsmEvent::Wakeup), FsmAction::Wakeup));
+            assert!(matches!(
+                fsm.handle_event(FsmEvent::Wakeup),
+                FsmAction::Wakeup
+            ));
             assert_eq!(fsm.state(), before);
         }
     }
@@ -2178,7 +2195,7 @@ mod tests {
 
         // Simulate receiving UPDATE with invalid ORIGIN
         let action = fsm.handle_event(FsmEvent::UpdateMsgErr {
-            subcode: 6, // Invalid ORIGIN Attribute
+            subcode: 6,    // Invalid ORIGIN Attribute
             data: vec![5], // The invalid origin value
         });
 

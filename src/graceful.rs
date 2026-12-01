@@ -158,7 +158,9 @@ mod tests {
 
     fn nlri(afi: Afi, port: u8) -> FlowSpecNlri {
         // destination-port =<port>
-        FlowSpecNlri::parse(&[0x03, 0x05, 0x81, port], afi).unwrap().0
+        FlowSpecNlri::parse(&[0x03, 0x05, 0x81, port], afi)
+            .unwrap()
+            .0
     }
 
     fn rib_with(routes: &[(Afi, u8)]) -> Rib {

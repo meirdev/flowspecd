@@ -235,7 +235,9 @@ pub fn parse_path_attributes(data: &[u8]) -> Result<Vec<PathAttribute>, DekuErro
             },
             Some(AttrTypeCode::ExtendedCommunities) => {
                 if value.len() % 8 != 0 {
-                    return Err(malformed("EXTENDED_COMMUNITIES: length not a multiple of 8"));
+                    return Err(malformed(
+                        "EXTENDED_COMMUNITIES: length not a multiple of 8",
+                    ));
                 }
                 PathAttribute::ExtendedCommunities(value.to_vec())
             }

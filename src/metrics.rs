@@ -55,7 +55,10 @@ fn write_counter<T>(
     if samples.is_empty() {
         return;
     }
-    out.push_str(&format!("# HELP {} {}\n# TYPE {} counter\n", name, help, name));
+    out.push_str(&format!(
+        "# HELP {} {}\n# TYPE {} counter\n",
+        name, help, name
+    ));
     for item in samples {
         let (label_text, value) = sample(item);
         out.push_str(&format!(

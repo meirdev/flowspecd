@@ -526,11 +526,17 @@ impl Open {
                 return Err(error(0, "truncated optional parameter".to_string()));
             };
             let Some(value) = rest.get(..*param_len as usize) else {
-                return Err(error(0, "optional parameter runs past the OPEN".to_string()));
+                return Err(error(
+                    0,
+                    "optional parameter runs past the OPEN".to_string(),
+                ));
             };
             params = &rest[*param_len as usize..];
             if *param_type != OPT_PARAM_CAPABILITIES {
-                return Err(error(4, format!("unsupported optional parameter {}", param_type)));
+                return Err(error(
+                    4,
+                    format!("unsupported optional parameter {}", param_type),
+                ));
             }
 
             let mut list = value;
@@ -539,7 +545,10 @@ impl Open {
                     return Err(error(0, "truncated capability".to_string()));
                 };
                 let Some(capability) = rest.get(..*len as usize) else {
-                    return Err(error(0, format!("capability {} runs past its parameter", code)));
+                    return Err(error(
+                        0,
+                        format!("capability {} runs past its parameter", code),
+                    ));
                 };
                 list = &rest[*len as usize..];
 
@@ -683,8 +692,17 @@ mod tests {
     #[test]
     fn test_open_graceful_restart_capability() {
         // Not offered unless asked for
-        assert_eq!(Open::with_flowspec(65001, 180, 1).capabilities().graceful_restart, None);
-        assert!(Open::with_flowspec(65001, 180, 1).capabilities().route_refresh);
+        assert_eq!(
+            Open::with_flowspec(65001, 180, 1)
+                .capabilities()
+                .graceful_restart,
+            None
+        );
+        assert!(
+            Open::with_flowspec(65001, 180, 1)
+                .capabilities()
+                .route_refresh
+        );
 
         let offer = |restarted| {
             Open::build(
@@ -752,7 +770,15 @@ mod tests {
             open.validate(0x0A000001).map_err(|e| e.subcode)
         };
         // What we send ourselves is valid, in one Capabilities parameter
-        let ours = Open::build(65002, 90, 0x0A000002, &OpenOptions { graceful_restart_time: Some(120), restarted: true });
+        let ours = Open::build(
+            65002,
+            90,
+            0x0A000002,
+            &OpenOptions {
+                graceful_restart_time: Some(120),
+                restarted: true,
+            },
+        );
         assert!(ours.validate(0x0A000001).is_ok());
         assert_eq!(ours.opt_params[0], 2);
         assert_eq!(ours.opt_params[1] as usize, ours.opt_params.len() - 2);
@@ -870,5 +896,4 @@ mod tests {
         let err = open.validate(my_bgp_id).unwrap_err();
         assert_eq!(err.subcode, 3); // Bad BGP Identifier
     }
-
 }

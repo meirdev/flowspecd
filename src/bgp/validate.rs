@@ -361,7 +361,11 @@ pub fn check_attributes(data: &[u8], ctx: &AttrContext) -> AttrCheck {
         } else if !ctx.ebgp() && !has(AttrTypeCode::LocalPref) {
             withdraw = Some("LOCAL_PREF is missing on an internal session".to_string());
         } else if let Some(segments) = &as_path {
-            let numbers = || segments.iter().flat_map(|(_, numbers)| numbers.iter().copied());
+            let numbers = || {
+                segments
+                    .iter()
+                    .flat_map(|(_, numbers)| numbers.iter().copied())
+            };
             if ctx.ebgp() {
                 // The neighbour's AS must be the left-most one (RFC 4271
                 // Section 6.3; required for FlowSpec by RFC 8955 Section 6)
@@ -438,7 +442,10 @@ mod tests {
         assert!(accepted(&check(&EBGP, &[REACH, ORIGIN, AS_PATH, DISCARD])));
         // Attribute order does not matter on receipt
         assert!(accepted(&check(&EBGP, &[ORIGIN, AS_PATH, REACH, DISCARD])));
-        assert!(accepted(&check(&IBGP, &[REACH, ORIGIN, EMPTY_AS_PATH, LOCAL_PREF])));
+        assert!(accepted(&check(
+            &IBGP,
+            &[REACH, ORIGIN, EMPTY_AS_PATH, LOCAL_PREF]
+        )));
         // A withdrawal needs nothing else, and End-of-RIB is one attribute
         assert!(accepted(&check(&EBGP, &[UNREACH])));
         assert!(accepted(&check(&EBGP, &[&[0x80, 15, 3, 0, 1, 133]])));
@@ -460,27 +467,49 @@ mod tests {
         let AttrCheck::TreatAsWithdraw { attrs, reason } = check(&EBGP, &[REACH, AS_PATH]) else {
             panic!("expected treat-as-withdraw");
         };
-        assert!(attrs.iter().any(|a| matches!(a, PathAttribute::MpReachNlri(_))));
+        assert!(attrs
+            .iter()
+            .any(|a| matches!(a, PathAttribute::MpReachNlri(_))));
         assert_eq!(reason, "ORIGIN is missing");
     }
 
     #[test]
     fn test_attribute_flags() {
         // ORIGIN flagged optional
-        assert!(withdrawn(&check(&EBGP, &[REACH, &[0xC0, 1, 1, 0], AS_PATH])));
+        assert!(withdrawn(&check(
+            &EBGP,
+            &[REACH, &[0xC0, 1, 1, 0], AS_PATH]
+        )));
         // Extended communities flagged well-known
         assert!(withdrawn(&check(
             &EBGP,
-            &[REACH, ORIGIN, AS_PATH, &[0x40, 16, 8, 0x80, 6, 0, 0, 0, 0, 0, 0]]
+            &[
+                REACH,
+                ORIGIN,
+                AS_PATH,
+                &[0x40, 16, 8, 0x80, 6, 0, 0, 0, 0, 0, 0]
+            ]
         )));
         // The partial bit and extended length are not part of the check
         assert!(accepted(&check(
             &EBGP,
-            &[REACH, ORIGIN, AS_PATH, &[0xF0, 16, 0, 8, 0x80, 6, 0, 0, 0, 0, 0, 0]]
+            &[
+                REACH,
+                ORIGIN,
+                AS_PATH,
+                &[0xF0, 16, 0, 8, 0x80, 6, 0, 0, 0, 0, 0, 0]
+            ]
         )));
 
         // MP_REACH_NLRI flagged transitive: the routes cannot be trusted
-        let result = check(&EBGP, &[&[0xC0, 14, 9, 0, 1, 133, 0, 0, 3, 5, 0x81, 80], ORIGIN, AS_PATH]);
+        let result = check(
+            &EBGP,
+            &[
+                &[0xC0, 14, 9, 0, 1, 133, 0, 0, 3, 5, 0x81, 80],
+                ORIGIN,
+                AS_PATH,
+            ],
+        );
         assert_eq!(reset_subcode(&result), Some(ATTRIBUTE_FLAGS_ERROR));
         // ...and the NOTIFICATION carries the attribute
         assert!(matches!(result, AttrCheck::Reset { data, .. } if data.len() == 12));
@@ -489,7 +518,10 @@ mod tests {
     #[test]
     fn test_unrecognized_attributes() {
         // Optional and unknown: carried along
-        assert!(accepted(&check(&EBGP, &[REACH, ORIGIN, AS_PATH, &[0xC0, 99, 2, 1, 2]])));
+        assert!(accepted(&check(
+            &EBGP,
+            &[REACH, ORIGIN, AS_PATH, &[0xC0, 99, 2, 1, 2]]
+        )));
         // Well-known and unknown
         let result = check(&EBGP, &[REACH, ORIGIN, AS_PATH, &[0x40, 99, 2, 1, 2]]);
         assert_eq!(reset_subcode(&result), Some(UNRECOGNIZED_WELL_KNOWN));
@@ -499,7 +531,8 @@ mod tests {
     fn test_duplicate_attributes() {
         // The second set of actions is discarded, not merged
         let rate: &[u8] = &[0xC0, 16, 8, 0x80, 6, 0, 0, 0x44, 0x7A, 0, 0];
-        let AttrCheck::Accept(attrs) = check(&EBGP, &[REACH, ORIGIN, AS_PATH, DISCARD, rate]) else {
+        let AttrCheck::Accept(attrs) = check(&EBGP, &[REACH, ORIGIN, AS_PATH, DISCARD, rate])
+        else {
             panic!("expected accept");
         };
         let communities: Vec<_> = attrs
@@ -507,7 +540,9 @@ mod tests {
             .filter(|a| matches!(a, PathAttribute::ExtendedCommunities(_)))
             .collect();
         assert_eq!(communities.len(), 1);
-        assert!(matches!(communities[0], PathAttribute::ExtendedCommunities(c) if c[4..] == [0; 4]));
+        assert!(
+            matches!(communities[0], PathAttribute::ExtendedCommunities(c) if c[4..] == [0; 4])
+        );
 
         // A second MP_REACH_NLRI makes it unclear which routes are meant
         let result = check(&EBGP, &[REACH, REACH, ORIGIN, AS_PATH]);
@@ -519,37 +554,50 @@ mod tests {
     #[test]
     fn test_malformed_values_withdraw_the_routes() {
         let cases: &[&[u8]] = &[
-            &[0x40, 1, 2, 0, 0],                // ORIGIN of two octets
-            &[0x40, 1, 1, 3],                   // ORIGIN value 3
-            &[0x40, 3, 3, 10, 0, 0],            // NEXT_HOP of three octets
-            &[0x80, 4, 2, 0, 1],                // MED of two octets
-            &[0xC0, 8, 3, 0, 0, 1],             // COMMUNITIES not a multiple of 4
-            &[0xC0, 8, 0],                      // empty COMMUNITIES
-            &[0xC0, 16, 4, 0x80, 6, 0, 0],      // EXTENDED_COMMUNITIES of four octets
-            &[0xC0, 16, 0],                     // empty EXTENDED_COMMUNITIES
+            &[0x40, 1, 2, 0, 0],           // ORIGIN of two octets
+            &[0x40, 1, 1, 3],              // ORIGIN value 3
+            &[0x40, 3, 3, 10, 0, 0],       // NEXT_HOP of three octets
+            &[0x80, 4, 2, 0, 1],           // MED of two octets
+            &[0xC0, 8, 3, 0, 0, 1],        // COMMUNITIES not a multiple of 4
+            &[0xC0, 8, 0],                 // empty COMMUNITIES
+            &[0xC0, 16, 4, 0x80, 6, 0, 0], // EXTENDED_COMMUNITIES of four octets
+            &[0xC0, 16, 0],                // empty EXTENDED_COMMUNITIES
         ];
         for bad in cases {
             let result = check(&EBGP, &[REACH, ORIGIN, AS_PATH, bad]);
             // The first two replace ORIGIN rather than add to it
-            let result = if bad[1] == 1 { check(&EBGP, &[REACH, bad, AS_PATH]) } else { result };
+            let result = if bad[1] == 1 {
+                check(&EBGP, &[REACH, bad, AS_PATH])
+            } else {
+                result
+            };
             assert!(withdrawn(&result), "{:02x?} gave {:?}", bad, result);
         }
 
         // A bad ATOMIC_AGGREGATE only loses the attribute
-        assert!(accepted(&check(&EBGP, &[REACH, ORIGIN, AS_PATH, &[0x40, 6, 1, 0]])));
+        assert!(accepted(&check(
+            &EBGP,
+            &[REACH, ORIGIN, AS_PATH, &[0x40, 6, 1, 0]]
+        )));
     }
 
     #[test]
     fn test_local_pref_from_an_external_peer_is_discarded() {
         // Well-formed or not, it is not an error and not kept
         for local_pref in [LOCAL_PREF, &[0x40, 5, 2, 0, 1]] {
-            let AttrCheck::Accept(attrs) = check(&EBGP, &[REACH, ORIGIN, AS_PATH, local_pref]) else {
+            let AttrCheck::Accept(attrs) = check(&EBGP, &[REACH, ORIGIN, AS_PATH, local_pref])
+            else {
                 panic!("expected accept");
             };
-            assert!(!attrs.iter().any(|a| matches!(a, PathAttribute::LocalPref(_))));
+            assert!(!attrs
+                .iter()
+                .any(|a| matches!(a, PathAttribute::LocalPref(_))));
         }
         // On an internal session a bad one withdraws the routes
-        assert!(withdrawn(&check(&IBGP, &[REACH, ORIGIN, EMPTY_AS_PATH, &[0x40, 5, 2, 0, 1]])));
+        assert!(withdrawn(&check(
+            &IBGP,
+            &[REACH, ORIGIN, EMPTY_AS_PATH, &[0x40, 5, 2, 0, 1]]
+        )));
     }
 
     #[test]
@@ -565,7 +613,9 @@ mod tests {
         assert!(withdrawn(&with_path(&[2, 2, 0, 0, 0xFD, 0xEA])));
         assert!(withdrawn(&with_path(&[2, 1, 0, 0, 0xFD, 0xEA, 7])));
         // Two segments, both sound
-        assert!(accepted(&with_path(&[2, 1, 0, 0, 0xFD, 0xEA, 1, 2, 0, 0, 0, 5, 0, 0, 0, 6])));
+        assert!(accepted(&with_path(&[
+            2, 1, 0, 0, 0xFD, 0xEA, 1, 2, 0, 0, 0, 5, 0, 0, 0, 6
+        ])));
     }
 
     #[test]
@@ -591,18 +641,36 @@ mod tests {
             }
             attr
         };
-        assert!(accepted(&check(&EBGP, &[REACH, ORIGIN, &path(&[65002, 64999])])));
+        assert!(accepted(&check(
+            &EBGP,
+            &[REACH, ORIGIN, &path(&[65002, 64999])]
+        )));
         // Someone else's AS first, or no path at all
-        assert!(withdrawn(&check(&EBGP, &[REACH, ORIGIN, &path(&[64999, 65002])])));
+        assert!(withdrawn(&check(
+            &EBGP,
+            &[REACH, ORIGIN, &path(&[64999, 65002])]
+        )));
         assert!(withdrawn(&check(&EBGP, &[REACH, ORIGIN, EMPTY_AS_PATH])));
         // An AS_SET first is not a left-most AS
-        assert!(withdrawn(&check(&EBGP, &[REACH, ORIGIN, &[0x40, 2, 6, 1, 1, 0, 0, 0xFD, 0xEA]])));
+        assert!(withdrawn(&check(
+            &EBGP,
+            &[REACH, ORIGIN, &[0x40, 2, 6, 1, 1, 0, 0, 0xFD, 0xEA]]
+        )));
 
         // Our own AS anywhere in the path is a loop, on either session type
-        assert!(withdrawn(&check(&EBGP, &[REACH, ORIGIN, &path(&[65002, 65001])])));
-        assert!(withdrawn(&check(&IBGP, &[REACH, ORIGIN, &path(&[64999, 65001]), LOCAL_PREF])));
+        assert!(withdrawn(&check(
+            &EBGP,
+            &[REACH, ORIGIN, &path(&[65002, 65001])]
+        )));
+        assert!(withdrawn(&check(
+            &IBGP,
+            &[REACH, ORIGIN, &path(&[64999, 65001]), LOCAL_PREF]
+        )));
         // An internal peer may send a path that starts anywhere
-        assert!(accepted(&check(&IBGP, &[REACH, ORIGIN, &path(&[64999]), LOCAL_PREF])));
+        assert!(accepted(&check(
+            &IBGP,
+            &[REACH, ORIGIN, &path(&[64999]), LOCAL_PREF]
+        )));
     }
 
     #[test]
@@ -633,7 +701,13 @@ mod tests {
         assert_eq!(reset_subcode(&result), Some(MALFORMED_ATTRIBUTE_LIST));
 
         // With MP_REACH_NLRI first, as RFC 7606 asks, only its routes go
-        assert!(withdrawn(&check(&EBGP, &[REACH, ORIGIN, &[0x40, 2, 60, 2, 1]])));
-        assert!(withdrawn(&check(&EBGP, &[REACH, ORIGIN, AS_PATH, &[0xD0, 16, 0]])));
+        assert!(withdrawn(&check(
+            &EBGP,
+            &[REACH, ORIGIN, &[0x40, 2, 60, 2, 1]]
+        )));
+        assert!(withdrawn(&check(
+            &EBGP,
+            &[REACH, ORIGIN, AS_PATH, &[0xD0, 16, 0]]
+        )));
     }
 }

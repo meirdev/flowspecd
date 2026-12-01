@@ -6,7 +6,6 @@ mod rib;
 mod rule;
 mod sample;
 
-use log::{debug, error, info, warn};
 use backend::nftables::Nftables;
 use backend::xdp::XdpBackend;
 use backend::Backend;
@@ -19,6 +18,7 @@ use bgp::validate::{check_attributes, AttrCheck, AttrContext};
 use bgp::{Afi, Open, PeerCapabilities, Safi, Update};
 use clap::Parser;
 use graceful::Retention;
+use log::{debug, error, info, warn};
 use rib::Rib;
 use rule::Rule;
 use sample::Sampling;
@@ -154,9 +154,8 @@ fn create_backend(args: &Args) -> Result<Box<dyn Backend>, Box<dyn Error>> {
                 XdpModeArg::Skb => aya::programs::XdpMode::Skb,
                 XdpModeArg::Driver => aya::programs::XdpMode::Driver,
             };
-            let backend = XdpBackend::attach(&args.xdp_interfaces, mode, sampling).map_err(|e| {
-                format!("{} (XDP needs root, or CAP_BPF and CAP_NET_ADMIN)", e)
-            })?;
+            let backend = XdpBackend::attach(&args.xdp_interfaces, mode, sampling)
+                .map_err(|e| format!("{} (XDP needs root, or CAP_BPF and CAP_NET_ADMIN)", e))?;
             Ok(Box::new(backend))
         }
     }
@@ -215,7 +214,10 @@ async fn command_reader_loop(path: String, tx: mpsc::Sender<PipeCommand>) {
     // Opening the FIFO read-write means we hold a writer ourselves: the open
     // does not wait for one, and reads do not hit EOF each time an external
     // writer closes. It is also a real async read, so nothing blocks exit.
-    let receiver = match pipe::OpenOptions::new().read_write(true).open_receiver(&path) {
+    let receiver = match pipe::OpenOptions::new()
+        .read_write(true)
+        .open_receiver(&path)
+    {
         Ok(receiver) => receiver,
         Err(e) => {
             error!("Pipe: Failed to open {}: {}", path, e);
@@ -307,7 +309,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     config.peer_as = args.peer_as;
     config.connect_retry_time = Duration::from_secs(args.connect_retry);
-    config.graceful_restart_time = (args.graceful_restart_time > 0).then_some(args.graceful_restart_time);
+    config.graceful_restart_time =
+        (args.graceful_restart_time > 0).then_some(args.graceful_restart_time);
 
     let mut fsm = Fsm::new(config);
 
@@ -418,7 +421,11 @@ async fn run<B: Backend + ?Sized>(
                 }
                 Ok(FsmAction::SessionEstablished) => {
                     if let Some(peer) = fsm.peer_open() {
-                        let kind = if peer.asn() == args.my_as { "iBGP" } else { "eBGP" };
+                        let kind = if peer.asn() == args.my_as {
+                            "iBGP"
+                        } else {
+                            "eBGP"
+                        };
                         info!("Session established!");
                         info!("  Peer AS: {} ({})", peer.asn(), kind);
                         info!("  Peer BGP ID: {:08X}", peer.bgp_id);
@@ -432,7 +439,11 @@ async fn run<B: Backend + ?Sized>(
                             Some(gr) => info!(
                                 "  Peer does Graceful Restart: restart time {} s{}",
                                 gr.restart_time,
-                                if gr.restarted { ", it has restarted" } else { "" }
+                                if gr.restarted {
+                                    ", it has restarted"
+                                } else {
+                                    ""
+                                }
                             ),
                             None => info!("  Peer does not do Graceful Restart"),
                         }
@@ -522,7 +533,10 @@ async fn run<B: Backend + ?Sized>(
         if fsm.has_pending_connection() {
             continue;
         }
-        info!("Session ended, restarting in {} seconds", args.restart_delay);
+        info!(
+            "Session ended, restarting in {} seconds",
+            args.restart_delay
+        );
         let restart_at = tokio::time::Instant::now() + restart_delay;
         loop {
             let stale_deadline = retention.deadline();
@@ -586,9 +600,10 @@ fn handle_update<B: Backend + ?Sized>(
         }
     };
     // Syntax was checked with the attributes, so these cannot fail
-    let (Ok(announced), Ok(withdrawn)) =
-        (extract_flowspec(&attrs), extract_flowspec_withdrawals(&attrs))
-    else {
+    let (Ok(announced), Ok(withdrawn)) = (
+        extract_flowspec(&attrs),
+        extract_flowspec_withdrawals(&attrs),
+    ) else {
         warn!("  Ignoring UPDATE: FlowSpec NLRI could not be read");
         return true;
     };
@@ -630,7 +645,10 @@ fn handle_update<B: Backend + ?Sized>(
     announced.retain(|nlri| {
         let negotiated = peer.supports(nlri.afi, Safi::FlowSpec);
         if !negotiated {
-            warn!("  Ignoring {:?} FlowSpec rule, the peer did not advertise that family: {}", nlri.afi, nlri);
+            warn!(
+                "  Ignoring {:?} FlowSpec rule, the peer did not advertise that family: {}",
+                nlri.afi, nlri
+            );
         }
         negotiated
     });
@@ -640,7 +658,10 @@ fn handle_update<B: Backend + ?Sized>(
     // 0x0d (RFC 8956 Section 6.1). Like the other redirects it cannot be
     // enforced here.
     let redirect_ipv6 = attrs.iter().any(|attr| match attr {
-        PathAttribute::Unknown { type_code: 25, data } => data
+        PathAttribute::Unknown {
+            type_code: 25,
+            data,
+        } => data
             .chunks_exact(20)
             .any(|community| community[0] & 0x3f == 0x00 && community[1] == 0x0d),
         _ => false,
@@ -652,7 +673,10 @@ fn handle_update<B: Backend + ?Sized>(
         let stale = rib.stale_count(Some(afi));
         info!("  End-of-RIB for {:?} FlowSpec", afi);
         if retention.end_of_rib(rib, afi) {
-            info!("  Removing {} retained rules the peer did not announce again", stale);
+            info!(
+                "  Removing {} retained rules the peer did not announce again",
+                stale
+            );
             changed = true;
         }
     }
@@ -686,7 +710,9 @@ fn handle_update<B: Backend + ?Sized>(
         // A rule enters the table only if it compiles and the backend can
         // enforce it exactly; otherwise the route is treated as absent
         let compiled = match redirect_ipv6 {
-            true => Err(rule::CompileError::Unsupported("redirect action".to_string())),
+            true => Err(rule::CompileError::Unsupported(
+                "redirect action".to_string(),
+            )),
             false => Rule::compile(nlri, &communities),
         };
         let rule = match compiled {
@@ -709,7 +735,10 @@ fn handle_update<B: Backend + ?Sized>(
         // A backend with a fixed capacity cannot take one more new rule
         let rule = match (rule, backend.max_rules()) {
             (Some(rule), Some(max)) if !rib.contains(nlri) && rib.len() >= max => {
-                warn!("  Not installing {}: the backend holds at most {} rules", rule.id, max);
+                warn!(
+                    "  Not installing {}: the backend holds at most {} rules",
+                    rule.id, max
+                );
                 None
             }
             (rule, _) => rule,
