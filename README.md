@@ -39,7 +39,7 @@ flowspecd --connect 10.0.0.2:179 --my-as 65001 --pipe /tmp/flowspec.pipe
 - `--listen`: Listen address ip:port (default: 127.0.0.1:1179)
 - `--connect`: Connect to peer ip:port instead of listening
 - `--dry-run`: Print nft commands without executing
-- `--metrics-port`: Prometheus metrics port (disabled if not set)
+- `--metrics-port`: Port of the Prometheus metrics endpoint, `/metrics` in the OpenMetrics text format (disabled if not set)
 - `--pipe`: Path to command pipe (FIFO) for runtime FlowSpec injection
 - `--connect-retry`: Seconds between connection attempts in `--connect` mode (default: 120)
 - `--metrics-address`: Address the metrics server binds to (default: 0.0.0.0)
@@ -262,6 +262,7 @@ What is implemented follows the RFCs listed at the top; received UPDATEs are val
 
 ```bash
 make test       # unit tests, no privileges needed
+make lint       # formatting and clippy, as CI checks them
 make test-xdp   # XDP program tests, needs root
 make test-e2e   # against real BGP implementations, no privileges needed
 ```

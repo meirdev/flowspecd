@@ -24,6 +24,9 @@ jobs:
       - name: Install clang
         run: clang --version || (sudo apt-get update && sudo apt-get install -y clang)
 
+      - name: Formatting and lints
+        run: make lint
+
       - name: Unit tests
         run: cargo test
 

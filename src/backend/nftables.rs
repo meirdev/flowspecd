@@ -195,10 +195,10 @@ struct NftOutput {
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
-#[allow(dead_code)]
 enum NftObject {
     Counter { counter: NamedCounter },
-    Other(serde_json::Value),
+    /// Everything else in the listing, which only has to parse
+    Other(#[allow(dead_code)] serde::de::IgnoredAny),
 }
 
 /// A named counter object, as listed by `nft -j`
@@ -308,25 +308,90 @@ fn render_ruleset(
     rules: &[Rule],
     sampling: Option<Sampling>,
 ) -> Result<(String, Objects), NftError> {
-    let mut script = String::new();
-    let mut objects = Objects::default();
-
+    let mut script = Script {
+        table,
+        commands: String::new(),
+        objects: Objects::default(),
+    };
     for rule in rules {
+        script.rule(rule, sampling)?;
+    }
+    Ok((script.commands, script.objects))
+}
+
+/// The nft commands that fill a table, and the named objects they create
+struct Script<'a> {
+    table: &'a str,
+    commands: String,
+    objects: Objects,
+}
+
+/// What one FlowSpec rule is rendered from
+struct Parts {
+    id: String,
+    /// The match statements; one nft rule per alternative
+    alternatives: Vec<String>,
+    /// The statement that samples the rule's packets, if it is sampled
+    sample: Option<String>,
+    /// The statement that rewrites the DSCP, with a trailing space, or
+    /// nothing
+    mark: String,
+    /// The rate above which packets are dropped, if the rule is limited
+    rate: Option<String>,
+}
+
+impl Script<'_> {
+    /// Append `add <kind> inet <table> <definition>`
+    fn add(&mut self, kind: &str, definition: &str) {
+        self.commands.push_str(&format!(
+            "add {} inet {} {}\n",
+            kind, self.table, definition
+        ));
+    }
+
+    /// Append an nft rule to `chain`
+    fn add_rule(&mut self, chain: &str, statements: &str) {
+        self.add("rule", &format!("{} {}", chain, statements));
+    }
+
+    /// Create a chain of the rule's own
+    fn add_chain(&mut self, name: &str) {
+        self.add("chain", name);
+        self.objects.chains.insert(name.to_string());
+    }
+
+    /// Create the counter `<id><suffix>`; returns the statement that
+    /// counts into it
+    fn counter(&mut self, id: &str, suffix: &str) -> String {
+        let name = format!("{}{}", id, suffix);
+        self.add("counter", &name);
+        self.objects.counters.insert(name.clone());
+        format!("counter name \"{}\"", name)
+    }
+
+    /// Create the limiter `<id><suffix>`, which matches packets over
+    /// `rate` if `over` and packets within it otherwise; returns the
+    /// statement that consults it
+    fn limiter(&mut self, id: &str, suffix: &str, over: bool, rate: String) -> String {
+        let name = format!("{}{}", id, suffix);
+        let over = if over { "over " } else { "" };
+        self.add("limit", &format!("{} {{ rate {}{} }}", name, over, rate));
+        self.objects.limits.insert(name.clone(), rate);
+        format!("limit name \"{}\"", name)
+    }
+
+    /// Render one FlowSpec rule at the end of the main chain
+    fn rule(&mut self, rule: &Rule, sampling: Option<Sampling>) -> Result<(), NftError> {
         let id = rule.id.to_string();
         let alternatives = render_matches(rule)?;
 
         let sample = match sampling {
             Some(config) if rule.action.sample => {
-                let name = format!("{}{}", id, SAMPLE_LIMIT_SUFFIX);
                 let rate = format!("{r}/second burst {r} packets", r = config.rate);
-                script.push_str(&format!(
-                    "add limit inet {} {} {{ rate {} }}\n",
-                    table, name, rate
-                ));
-                objects.limits.insert(name.clone(), rate);
+                let limiter = self.limiter(&id, SAMPLE_LIMIT_SUFFIX, false, rate);
                 Some(format!(
-                    "limit name \"{}\" log prefix \"{}\" group {} snaplen {}",
-                    name,
+                    "{} log prefix \"{}\" group {} snaplen {}",
+                    limiter,
                     id,
                     config.nflog_group,
                     nflog::SNAPLEN
@@ -334,111 +399,112 @@ fn render_ruleset(
             }
             _ => None,
         };
-
-        let mut counter = |suffix: &str| {
-            let name = format!("{}{}", id, suffix);
-            script.push_str(&format!("add counter inet {} {}\n", table, name));
-            objects.counters.insert(name.clone());
-            format!("counter name \"{}\"", name)
-        };
         let mark = match (rule.action.dscp, rule.matches.family) {
             (Some(dscp), Family::Ipv4) => format!("ip dscp set {} ", dscp),
             (Some(dscp), Family::Ipv6) => format!("ip6 dscp set {} ", dscp),
             (None, _) => String::new(),
         };
-
-        let limit = match rule.action.verdict {
+        let rate = match rule.action.verdict {
             Verdict::LimitBytes(rate) => Some(format!("{} bytes/second", rate)),
             Verdict::LimitPackets(rate) => Some(format!("{}/second", rate)),
             Verdict::Accept | Verdict::Drop => None,
+        };
+        let parts = Parts {
+            id,
+            alternatives,
+            sample,
+            mark,
+            rate,
         };
 
         // A rule with the T bit set does not end evaluation: unless it
         // drops the packet, the rules after it are tried as well (RFC 8955
         // Section 7.3). Dropping is final either way.
         if rule.action.continues && rule.action.verdict != Verdict::Drop {
-            let matched = counter(MATCH_COUNTER_SUFFIX);
-            // No verdict at the end, so nft carries on with the next rule
-            let mut statements = format!("{} {}", matched, mark);
-            if let Some(rate) = limit {
-                let dropped = counter(DROP_COUNTER_SUFFIX);
-                let limit = format!("{}{}", id, LIMIT_SUFFIX);
-                script.push_str(&format!(
-                    "add limit inet {} {} {{ rate over {} }}\n",
-                    table, limit, rate
-                ));
-                statements.push_str(&format!("limit name \"{}\" {} drop", limit, dropped));
-                objects.limits.insert(limit, rate);
-            }
-            let statements = statements.trim_end();
+            self.continuing_rule(parts);
+        } else {
+            self.final_rule(parts, rule.action.verdict == Verdict::Drop);
+        }
+        Ok(())
+    }
 
-            if let [matches] = alternatives.as_slice() {
-                if let Some(sample) = &sample {
-                    script.push_str(&format!(
-                        "add rule inet {} {} {} {}\n",
-                        table, CHAIN_NAME, matches, sample
-                    ));
-                }
-                script.push_str(&format!(
-                    "add rule inet {} {} {} {} comment \"{}\"\n",
-                    table, CHAIN_NAME, matches, statements, id
-                ));
-            } else {
-                // A packet can satisfy several alternatives, but the rule
-                // must act on it once. The alternatives go in a chain of
-                // their own, each handing over to the action chain with
-                // `goto`: the first that matches runs the actions, and
-                // since `goto` does not return to the alternatives,
-                // evaluation resumes after the `jump` in the main chain.
-                let alternatives_chain = format!("{}{}", id, ALTERNATIVES_SUFFIX);
-                script.push_str(&format!("add chain inet {} {}\n", table, id));
-                if let Some(sample) = &sample {
-                    script.push_str(&format!("add rule inet {} {} {}\n", table, id, sample));
-                }
-                script.push_str(&format!("add rule inet {} {} {}\n", table, id, statements));
-                script.push_str(&format!(
-                    "add chain inet {} {}\n",
-                    table, alternatives_chain
-                ));
-                for matches in &alternatives {
-                    script.push_str(&format!(
-                        "add rule inet {} {} {} goto {}\n",
-                        table, alternatives_chain, matches, id
-                    ));
-                }
-                script.push_str(&format!(
-                    "add rule inet {} {} jump {} comment \"{}\"\n",
-                    table, CHAIN_NAME, alternatives_chain, id
-                ));
-                objects.chains.insert(id.clone());
-                objects.chains.insert(alternatives_chain);
+    /// A rule after which evaluation goes on: its statements end without a
+    /// verdict, so nft carries on with the next rule
+    fn continuing_rule(&mut self, parts: Parts) {
+        let Parts {
+            id,
+            alternatives,
+            sample,
+            mark,
+            rate,
+        } = parts;
+
+        let matched = self.counter(&id, MATCH_COUNTER_SUFFIX);
+        let mut statements = format!("{} {}", matched, mark);
+        if let Some(rate) = rate {
+            let dropped = self.counter(&id, DROP_COUNTER_SUFFIX);
+            let limiter = self.limiter(&id, LIMIT_SUFFIX, true, rate);
+            statements.push_str(&format!("{} {} drop", limiter, dropped));
+        }
+        let statements = statements.trim_end();
+
+        if let [matches] = alternatives.as_slice() {
+            if let Some(sample) = &sample {
+                self.add_rule(CHAIN_NAME, &format!("{} {}", matches, sample));
             }
-            continue;
+            self.add_rule(
+                CHAIN_NAME,
+                &format!("{} {} comment \"{}\"", matches, statements, id),
+            );
+            return;
         }
 
-        let action = match (rule.action.verdict, limit) {
-            (Verdict::Drop, _) => format!("{} drop", counter(DROP_COUNTER_SUFFIX)),
-            (_, None) => format!("{} {}accept", counter(MATCH_COUNTER_SUFFIX), mark),
-            (_, Some(rate)) => {
+        // A packet can satisfy several alternatives, but the rule must act
+        // on it once. The alternatives go in a chain of their own, each
+        // handing over to the action chain with `goto`: the first that
+        // matches runs the actions, and since `goto` does not return to
+        // the alternatives, evaluation resumes after the `jump` in the
+        // main chain.
+        let alternatives_chain = format!("{}{}", id, ALTERNATIVES_SUFFIX);
+        self.add_chain(&id);
+        if let Some(sample) = &sample {
+            self.add_rule(&id, sample);
+        }
+        self.add_rule(&id, statements);
+        self.add_chain(&alternatives_chain);
+        for matches in &alternatives {
+            self.add_rule(&alternatives_chain, &format!("{} goto {}", matches, id));
+        }
+        self.add_rule(
+            CHAIN_NAME,
+            &format!("jump {} comment \"{}\"", alternatives_chain, id),
+        );
+    }
+
+    /// A rule that decides: every packet it matches is dropped or accepted
+    fn final_rule(&mut self, parts: Parts, drop: bool) {
+        let Parts {
+            id,
+            alternatives,
+            sample,
+            mark,
+            rate,
+        } = parts;
+
+        let action = match rate {
+            _ if drop => format!("{} drop", self.counter(&id, DROP_COUNTER_SUFFIX)),
+            None => format!("{} {}accept", self.counter(&id, MATCH_COUNTER_SUFFIX), mark),
+            Some(rate) => {
                 // A rate-limited rule gets its own chain: every alternative
                 // jumps to it, so they share one limiter, and traffic under
                 // the limit is accepted there instead of falling through to
                 // lower-precedence rules.
-                let matched = counter(MATCH_COUNTER_SUFFIX);
-                let dropped = counter(DROP_COUNTER_SUFFIX);
-                let limit = format!("{}{}", id, LIMIT_SUFFIX);
-                script.push_str(&format!(
-                    "add limit inet {} {} {{ rate over {} }}\n",
-                    table, limit, rate
-                ));
-                script.push_str(&format!("add chain inet {} {}\n", table, id));
-                script.push_str(&format!(
-                    "add rule inet {} {} limit name \"{}\" {} drop\n",
-                    table, id, limit, dropped
-                ));
-                objects.limits.insert(limit, rate);
-                script.push_str(&format!("add rule inet {} {} {}accept\n", table, id, mark));
-                objects.chains.insert(id.clone());
+                let matched = self.counter(&id, MATCH_COUNTER_SUFFIX);
+                let dropped = self.counter(&id, DROP_COUNTER_SUFFIX);
+                let limiter = self.limiter(&id, LIMIT_SUFFIX, true, rate);
+                self.add_chain(&id);
+                self.add_rule(&id, &format!("{} {} drop", limiter, dropped));
+                self.add_rule(&id, &format!("{}accept", mark));
                 format!("{} goto {}", matched, id)
             }
         };
@@ -447,19 +513,14 @@ fn render_ruleset(
             // A packet stops at the first alternative it matches, so it is
             // sampled once
             if let Some(sample) = &sample {
-                script.push_str(&format!(
-                    "add rule inet {} {} {} {}\n",
-                    table, CHAIN_NAME, matches, sample
-                ));
+                self.add_rule(CHAIN_NAME, &format!("{} {}", matches, sample));
             }
-            script.push_str(&format!(
-                "add rule inet {} {} {} {} comment \"{}\"\n",
-                table, CHAIN_NAME, matches, action, id
-            ));
+            self.add_rule(
+                CHAIN_NAME,
+                &format!("{} {} comment \"{}\"", matches, action, id),
+            );
         }
     }
-
-    Ok((script, objects))
 }
 
 /// Render the match part of a rule as nft statements.

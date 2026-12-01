@@ -547,6 +547,10 @@ fn report_samples(mut ring: RingBuf<MapData>) -> Result<(), String> {
 
 type StatsMap = PerCpuHashMap<MapData, u64, FsStats>;
 
+/// The rules that have state in the maps, by id, with the (rate, burst) of
+/// the rate-limited ones
+type RuleState = HashMap<u64, Option<(u64, u64)>>;
+
 /// The loaded program and its maps
 struct Kernel {
     /// Owns the program and its attachments; dropping it detaches them
@@ -566,7 +570,7 @@ struct Kernel {
     /// Index entries currently in the map for each bank
     prefix_keys: [Vec<LpmKey<LpmData>>; 2],
     /// Rules installed now, with the (rate, burst) of the limited ones
-    installed: HashMap<u64, Option<(u64, u64)>>,
+    installed: RuleState,
 }
 
 /// Result of one test run of the program
@@ -742,16 +746,39 @@ impl Kernel {
             .map_err(|e| kernel("XDP program has the wrong type", e))
     }
 
+    /// Replace the ruleset the program enforces with `compiled`
     fn install(&mut self, compiled: &[FsRule]) -> Result<(), XdpError> {
         let cpus = aya::util::nr_cpus()
             .map_err(|(what, e)| kernel(what, e))?
             .get() as usize;
-        let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        // Held throughout, so a scrape sees the counters of one ruleset
+        let stats = Arc::clone(&self.stats);
+        let mut stats = stats.lock().unwrap_or_else(|e| e.into_inner());
 
-        // 1. Build the new ruleset in the bank the program is not reading.
-        //    First clear the index entries the bank still holds from two
-        //    commits ago; nothing has read them since the last switch.
+        // Build the new ruleset in the bank the program is not reading,
+        // and give its rules their state
         let bank = 1 - self.live_bank;
+        self.fill_bank(bank, compiled)?;
+        let next = self.create_state(compiled, &mut stats, cpus)?;
+
+        // Switch. One 32-bit write: the program sees the old ruleset or
+        // the new one, never part of each.
+        self.active
+            .set(0, &bank, 0)
+            .map_err(|e| kernel("activating the ruleset", e))?;
+        self.live_bank = bank;
+
+        self.remove_state(&next, &mut stats);
+        self.installed = next;
+
+        Ok(())
+    }
+
+    /// Write `compiled` and its index into `bank`, which the program must
+    /// not be reading
+    fn fill_bank(&mut self, bank: u32, compiled: &[FsRule]) -> Result<(), XdpError> {
+        // Clear the index entries the bank still holds from two commits
+        // ago; nothing has read them since the last switch
         for key in std::mem::take(&mut self.prefix_keys[bank as usize]) {
             if let Err(e) = self.prefixes.remove(&key) {
                 warn!("XDP: could not remove a stale index entry: {}", e);
@@ -817,10 +844,19 @@ impl Kernel {
         self.layout
             .set(bank, &layout, 0)
             .map_err(|e| kernel("writing the bank layout", e))?;
+        Ok(())
+    }
 
-        // 2. Give new rules their counters and limiter state. A rule that
-        //    was already installed keeps both, unless its rate changed.
-        let mut next: HashMap<u64, Option<(u64, u64)>> = HashMap::new();
+    /// Give new rules their counters and limiter state. A rule that was
+    /// already installed keeps both, unless its rate changed. Returns the
+    /// state the rules of `compiled` have between them.
+    fn create_state(
+        &mut self,
+        compiled: &[FsRule],
+        stats: &mut StatsMap,
+        cpus: usize,
+    ) -> Result<RuleState, XdpError> {
+        let mut next = RuleState::new();
         for rule in compiled {
             let limit = matches!(rule.verdict, VERDICT_LIMIT_BYTES | VERDICT_LIMIT_PACKETS)
                 .then_some((rule.rate, rule.burst));
@@ -847,16 +883,12 @@ impl Kernel {
             }
             next.insert(rule.id, limit);
         }
+        Ok(next)
+    }
 
-        // 3. Switch. One 32-bit write: the program sees the old ruleset or
-        //    the new one, never part of each.
-        self.active
-            .set(0, &bank, 0)
-            .map_err(|e| kernel("activating the ruleset", e))?;
-        self.live_bank = bank;
-
-        // 4. Drop the state of rules that are gone. Failures here only leak
-        //    a map entry until the next commit.
+    /// Drop the state of installed rules that are not in `next`. Failures
+    /// here only leak a map entry until the next commit.
+    fn remove_state(&mut self, next: &RuleState, stats: &mut StatsMap) {
         for (id, limit) in &self.installed {
             if !next.contains_key(id) {
                 if let Err(e) = stats.remove(id) {
@@ -877,9 +909,6 @@ impl Kernel {
                 }
             }
         }
-        self.installed = next;
-
-        Ok(())
     }
 }
 
