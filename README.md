@@ -188,7 +188,7 @@ This shows what a rule is hitting, for example whether a mitigation rule is drop
 - The lines are logged at `info` level under the target `flowspecd::sample`, so `RUST_LOG=warn,flowspecd::sample=info` keeps only them, and `RUST_LOG=info,flowspecd::sample=off` drops them.
 - `--sample-rate 0` turns sampling off: the S bit is then ignored.
 - Sampling needs the same privileges as enforcing. If the daemon cannot set it up (with nftables: another program is already listening on the NFLOG group), it says so at startup and runs without sampling.
-- With `continue`, a packet can go through several sampled rules. nftables logs it once for each; XDP logs it once, for the first of them.
+- With `continue`, a packet can go through several sampled rules. It is logged once for each, against that rule's own allowance.
 
 A rule is IPv6 if it has an IPv6 prefix or `flow-label`; otherwise it is IPv4:
 
@@ -268,4 +268,4 @@ make test-e2e   # against real BGP implementations, no privileges needed
 
 `make test-e2e` runs the daemon on loopback against [GoBGP](https://github.com/osrg/gobgp) and [ExaBGP](https://github.com/Exa-Networks/exabgp) and checks what each side ends up with: the rules the daemon would install for what the peer announces, and what the peer learns from the daemon. It covers IPv4 and IPv6 rules, withdrawals, ordering, the sampling and non-terminal action bits, iBGP and eBGP with 2- and 4-octet AS numbers, Route Refresh, and Graceful Restart across a killed and restarted peer. A third part uses a scripted peer for what real implementations do not produce: malformed messages and the corner cases of Graceful Restart. The tests need `gobgpd`, `gobgp` and `exabgp` (version 5) on `PATH`, or `GOBGP_DIR` and `EXABGP_BIN` pointing at them; tests for a missing one are skipped.
 
-`make test-xdp` loads the XDP program and runs it in the kernel on crafted packets with `BPF_PROG_TEST_RUN`; no network interface is involved. It checks every match field, the actions, the counters and sampling, and compares the kernel's verdict with an independent reference matcher on 24,000 random rule and packet combinations. It also prints the per-packet cost of scanning 0 to 512 rules.
+`make test-xdp` loads the XDP program and runs it in the kernel on crafted packets with `BPF_PROG_TEST_RUN`; no network interface is involved. It checks every match field, the actions, the counters and sampling, and compares the kernel's verdict with an independent reference matcher on 24,000 random rule and packet combinations. It also prints the per-packet cost of scanning 0 to 512 rules. One test guards the program's size as the kernel's verifier sees it: the kernel refuses a program it cannot check within a million instructions, how many it needs varies between kernel versions, and the test fails if the program takes more than a quarter of that on the kernel it runs on.
