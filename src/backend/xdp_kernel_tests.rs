@@ -1373,7 +1373,7 @@ fn sampling_follows_the_t_bit_and_the_configuration() {
 
     // With sampling off, the S bit changes nothing
     let mut h = Harness::new();
-    h.install(&[dropped.clone()]);
+    h.install(std::slice::from_ref(&dropped));
     assert_eq!(h.verdict(&tcp4()), XDP_DROP);
     assert_eq!(h.samples(), []);
 }
@@ -1427,7 +1427,7 @@ fn counters() {
     assert!(h.stats(&drop).is_none());
 
     // A rule that returns starts from zero
-    h.install(&[drop.clone()]);
+    h.install(std::slice::from_ref(&drop));
     assert_eq!(h.stats(&drop).unwrap().matched_packets, 0);
 }
 
@@ -1729,7 +1729,9 @@ fn scan_cost() {
     // TCP 10.1.0.2:40000 -> 10.2.0.2:80
     let probe = tcp4().build();
 
-    let shapes: [(&str, fn(usize) -> String); 5] = [
+    /// A name, and the text of rule `i` of a ruleset of that shape
+    type Shape = (&'static str, fn(usize) -> String);
+    let shapes: [Shape; 5] = [
         ("each rule a different destination /32", |i| {
             format!(
                 "destination 172.16.{}.{}/32 destination-port =80 then discard",

@@ -571,7 +571,7 @@ fn compile_action(ext_communities: &[u8]) -> Result<Action, CompileError> {
     // The S and T bits of the traffic-action community
     let mut traffic_action = None;
 
-    for chunk in ext_communities.chunks_exact(8) {
+    for chunk in ext_communities.as_chunks::<8>().0 {
         // Communities that are not FlowSpec actions (route targets, ...) fail
         // to decode and are not ours to interpret
         let Ok((_, community)) = TrafficAction::from_bytes((chunk, 0)) else {

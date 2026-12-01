@@ -31,6 +31,8 @@ pub const GR_MAX_RESTART_TIME: u16 = 0x0FFF;
 /// Per-family flag: forwarding state was preserved
 const GR_FAMILY_FORWARDING: u8 = 0x80;
 
+/// Cease subcode: the operator ended the session (RFC 4486 Section 4)
+pub const CEASE_ADMINISTRATIVE_SHUTDOWN: u8 = 2;
 /// Cease subcode: the session is to be fully terminated even where
 /// NOTIFICATIONs are otherwise graceful (RFC 8538 Section 3)
 pub const CEASE_HARD_RESET: u8 = 9;
@@ -121,6 +123,21 @@ pub enum ErrorCode {
     /// A peer's NOTIFICATION is still a NOTIFICATION whatever its code.
     #[deku(id_pat = "_")]
     Unknown(u8),
+}
+
+impl ErrorCode {
+    /// The code as it is on the wire
+    pub fn code(self) -> u8 {
+        match self {
+            Self::MessageHeader => 1,
+            Self::OpenMessage => 2,
+            Self::UpdateMessage => 3,
+            Self::HoldTimerExpired => 4,
+            Self::FiniteStateMachine => 5,
+            Self::Cease => 6,
+            Self::Unknown(code) => code,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, DekuRead, DekuWrite)]
@@ -251,7 +268,6 @@ pub struct Update {
 /// BGP Capability (RFC 5492)
 /// Format: code (1 byte) + length (1 byte) + value
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum Capability {
     MultiProtocol { afi: Afi, safi: Safi },
     RouteRefresh,
@@ -490,7 +506,9 @@ impl Open {
                             notification: head & GR_FLAG_NOTIFICATION != 0,
                             restart_time: head & GR_MAX_RESTART_TIME,
                             families: families
-                                .chunks_exact(4)
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
                                 .map(|f| {
                                     (
                                         u16::from_be_bytes([f[0], f[1]]),
