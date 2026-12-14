@@ -1,5 +1,12 @@
 # flowspecd
 
+<div align="center">
+  <img src="logo.png" width="300" />
+</div>
+
+&nbsp;
+&nbsp;
+
 A BGP FlowSpec daemon that receives FlowSpec rules via BGP and enforces them with nftables or with an XDP program.
 
 ## Docs
