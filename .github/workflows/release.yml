@@ -13,27 +13,39 @@ jobs:
     permissions:
       contents: write
 
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
 
     strategy:
       matrix:
-        BUILD_TARGET: [x86_64-unknown-linux-musl]
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
 
     steps:
       - uses: actions/checkout@v4
 
-      # build.rs compiles the XDP program with clang
-      - name: Install clang
-        run: clang --version || (sudo apt-get update && sudo apt-get install -y clang)
+      # The arm runner image may not ship a Rust toolchain
+      - name: Install Rust
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
 
       - name: Add the musl target
-        run: rustup target add ${{ matrix.BUILD_TARGET }}
+        run: rustup target add ${{ matrix.target }}
 
+      # Built without the xdp feature: the nftables backend only
       - name: Build
-        run: cargo build --release --target ${{ matrix.BUILD_TARGET }}
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Name the binary after its target
+        run: cp target/${{ matrix.target }}/release/flowspecd flowspecd-${{ matrix.target }}
 
       - name: Update binaries to release
         uses: softprops/action-gh-release@v2
         if: github.ref_type == 'tag'
         with:
-          files: target/${{ matrix.BUILD_TARGET }}/release/flowspecd
+          files: flowspecd-${{ matrix.target }}

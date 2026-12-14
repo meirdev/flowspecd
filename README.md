@@ -29,7 +29,7 @@ flowspecd --connect 10.0.0.2:179 --my-as 65001 --pipe /tmp/flowspec.pipe
 
 ### Options
 
-- `--backend`: `nftables` (default) or `xdp`
+- `--backend`: `nftables` (default) or `xdp` (only in a build with the `xdp` feature)
 - `--xdp-interface`: Interface to attach the XDP program to; repeat for several (required with `--backend xdp`)
 - `--xdp-mode`: `default` (native if the driver supports it), `skb` (generic, slower) or `driver`
 - `--my-as`: Local AS number, 2- or 4-octet (default: 65001)
@@ -213,7 +213,13 @@ Both backends enforce the same rules with the same first-match order. They diffe
 flowspecd --backend xdp --xdp-interface eth0 --listen 0.0.0.0:179
 ```
 
-The XDP program is `bpf/flowspec.bpf.c`. It is compiled with clang when the daemon is built and embedded in the binary, so clang is a build requirement but nothing extra is needed at run time. Rate limits use a token bucket holding one second of traffic; under multi-CPU contention the enforced rate is approximate.
+The XDP backend is behind the `xdp` Cargo feature, which is off by default; the release binaries are built without it. Build it with:
+
+```bash
+cargo build --release --features xdp
+```
+
+The XDP program is `bpf/flowspec.bpf.c`. With the feature on, it is compiled with clang when the daemon is built and embedded in the binary, so clang is a build requirement but nothing extra is needed at run time. Rate limits use a token bucket holding one second of traffic; under multi-CPU contention the enforced rate is approximate.
 
 A packet is not compared with every rule. On each ruleset change the daemon builds a longest-prefix-match index on the destination or the source address, whichever narrows the search more, and a packet is only compared with the rules whose prefix contains its address, plus the rules that have no prefix on that address. The cost per packet therefore follows the number of rules that could apply to its address: 512 rules for 512 different hosts cost the same as one rule, while 512 rules on the same host are still tried one by one.
 

@@ -1,6 +1,7 @@
-//! Compiles the XDP program (bpf/flowspec.bpf.c) into an eBPF object that
-//! is embedded in the binary. The source needs nothing but clang; set CLANG
-//! to use a specific one.
+//! With the `xdp` feature, compiles the XDP program (bpf/flowspec.bpf.c)
+//! into an eBPF object that is embedded in the binary. The source needs
+//! nothing but clang; set CLANG to use a specific one. Without the feature
+//! nothing is compiled and clang is not needed.
 
 use std::env;
 use std::path::PathBuf;
@@ -9,6 +10,10 @@ use std::process::Command;
 const SOURCE: &str = "bpf/flowspec.bpf.c";
 
 fn main() {
+    if env::var_os("CARGO_FEATURE_XDP").is_none() {
+        return;
+    }
+
     println!("cargo:rerun-if-changed={}", SOURCE);
     println!("cargo:rerun-if-env-changed=CLANG");
 

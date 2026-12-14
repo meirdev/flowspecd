@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # build.rs compiles the XDP program with clang
+      # build.rs compiles the XDP program with clang (xdp feature)
       - name: Install clang
         run: clang --version || (sudo apt-get update && sudo apt-get install -y clang)
 
@@ -28,9 +28,9 @@ jobs:
         run: make lint
 
       - name: Unit tests
-        run: cargo test
+        run: cargo test --features xdp
 
-      - name: Release build (musl)
+      - name: Release build (musl, without xdp)
         run: |
           rustup target add x86_64-unknown-linux-musl
           cargo build --release --target x86_64-unknown-linux-musl
