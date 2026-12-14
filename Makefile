@@ -4,15 +4,17 @@ fmt:
 	cargo fmt
 
 # What CI checks besides the tests: formatting, and no clippy warnings
+# with and without the xdp feature
 lint:
 	cargo fmt --check
 	cargo clippy --all-targets -- -D warnings
+	cargo clippy --all-targets --features xdp -- -D warnings
 
 compile-musl:
-	cargo build --target x86_64-unknown-linux-musl --release
+	cargo build --target $(shell uname -m)-unknown-linux-musl --release
 
 test:
-	cargo test
+	cargo test --features xdp
 
 # Runs the XDP program in the kernel on crafted packets (BPF_PROG_TEST_RUN).
 # Needs root. The test binary is built as the current user and only run
@@ -20,8 +22,8 @@ test:
 # from cargo's JSON output, which is the same whatever the terminal, the
 # colour setting or the cargo version.
 test-xdp:
-	cargo test --no-run
-	@binary=$$(cargo test --no-run --message-format=json 2>/dev/null \
+	cargo test --features xdp --no-run
+	@binary=$$(cargo test --features xdp --no-run --message-format=json 2>/dev/null \
 		| grep -o '"executable":"[^"]*"' | tail -1 | cut -d'"' -f4); \
 	if [ -z "$$binary" ]; then echo "test-xdp: cannot find the test binary" >&2; exit 1; fi; \
 	echo "sudo $$binary kernel_tests"; \

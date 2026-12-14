@@ -1,5 +1,6 @@
 mod nflog;
 pub mod nftables;
+#[cfg(feature = "xdp")]
 pub mod xdp;
 
 use crate::rule::Rule;

@@ -1,12 +1,16 @@
 [package]
 name = "flowspecd"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "BGP FlowSpec daemon for dynamic firewall rule injection"
 license = "MIT"
 
+[features]
+# The XDP backend: needs clang at build time to compile bpf/flowspec.bpf.c
+xdp = ["dep:aya"]
+
 [dependencies]
-aya = "0.16.0"
+aya = { version = "0.16.0", optional = true }
 clap = { version = "4", features = ["derive"] }
 deku = "0.20.3"
 env_logger = "0.11.12"
