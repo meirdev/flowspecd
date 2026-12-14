@@ -12,17 +12,19 @@ mod sample;
 use std::error::Error;
 use std::time::Duration;
 
-use aya::programs::XdpMode;
 use clap::Parser;
 use log::{error, info, warn};
 use tokio::signal::unix::{signal, Signal, SignalKind};
 
 use backend::nftables::Nftables;
+#[cfg(feature = "xdp")]
 use backend::xdp::XdpBackend;
 use backend::Backend;
 use bgp::fsm::{Fsm, FsmAction, FsmConfig, FsmError, FsmEvent, FsmState};
 use bgp::{Afi, Open, PeerCapabilities, Safi};
-use cli::{Args, BackendKind, XdpModeArg};
+#[cfg(feature = "xdp")]
+use cli::XdpModeArg;
+use cli::{Args, BackendKind};
 use enforcer::Enforcer;
 use graceful::Retention;
 use sample::Sampling;
@@ -35,8 +37,12 @@ fn create_backend(args: &Args) -> Result<Box<dyn Backend>, Box<dyn Error>> {
     });
     match args.backend {
         BackendKind::Nftables => Ok(Box::new(Nftables::new(args.dry_run, sampling))),
+        #[cfg(feature = "xdp")]
         BackendKind::Xdp if args.dry_run => Ok(Box::new(XdpBackend::dry_run(sampling))),
+        #[cfg(feature = "xdp")]
         BackendKind::Xdp => {
+            use aya::programs::XdpMode;
+
             if args.xdp_interfaces.is_empty() {
                 return Err("--backend xdp needs at least one --xdp-interface".into());
             }

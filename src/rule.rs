@@ -247,6 +247,7 @@ impl RuleId {
     }
 }
 
+#[cfg(feature = "xdp")]
 impl RuleId {
     /// The id as a number, for backends that key state by it
     pub fn as_u64(self) -> u64 {

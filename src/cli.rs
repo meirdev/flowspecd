@@ -6,16 +6,18 @@ use clap::Parser;
 
 #[derive(Parser, Debug)]
 #[command(name = "flowspecd")]
-#[command(about = "BGP FlowSpec daemon with nftables and XDP backends")]
+#[command(about = "BGP FlowSpec daemon with nftables and (optionally) XDP backends")]
 pub struct Args {
     /// Where rules are enforced
     #[arg(long, value_enum, default_value_t = BackendKind::Nftables)]
     pub backend: BackendKind,
 
+    #[cfg(feature = "xdp")]
     /// Interface to attach the XDP program to (repeat for several)
     #[arg(long = "xdp-interface", value_name = "NAME")]
     pub xdp_interfaces: Vec<String>,
 
+    #[cfg(feature = "xdp")]
     /// How the XDP program is attached: default lets the kernel choose
     /// (native if the driver supports it), skb is the slower generic mode
     #[arg(long, value_enum, default_value_t = XdpModeArg::Default)]
@@ -100,9 +102,11 @@ pub struct Args {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum BackendKind {
     Nftables,
+    #[cfg(feature = "xdp")]
     Xdp,
 }
 
+#[cfg(feature = "xdp")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum XdpModeArg {
     Default,
